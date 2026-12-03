@@ -41,7 +41,7 @@ The code is the production tree except for these, all deliberate:
 - Four strings in `p100-docs/DUAL-GPU-2XP100.md` and one in `common/speculative.cpp` are redacted for the same reason.
 - One comment in `common/speculative.cpp` describes the draft-depth defaults wrongly in production (`0/1` means "off", not "one token deep"); here it says what the code does.
 - The build fix in `scripts/ui-assets.cmake` is not in production: without it a clean build directory cannot compile `llama-server` when a partial asset tree is present, and embedding that tree would ship a broken page.
-- Seven comments in the delta were rewritten to read as documentation rather than as notes to the author. Comments only: no statement changes, and the tree at commit 16 is still the anchor above.
+- Comments in the delta were rewritten to read as documentation rather than as notes to the author: 12 files, 35 lines added and 34 removed, none of them a statement. `git diff b71375e HEAD -- '*.c' '*.cpp' '*.h' '*.cuh' '*.cu' '*.cmake'` shows the whole change.
 - The harness scripts under `tools/` had the original author's home and mount paths baked in; they now carry neutral ones (`/opt/llama.cpp`, `/models`, `/scratch`).
 - The documentation.
 

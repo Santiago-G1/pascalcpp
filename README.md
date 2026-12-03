@@ -106,7 +106,7 @@ Almost every flag here is upstream's; the base fork adds `--spec-draft-n-ubatch`
 +   the build fix and the documentation
 ```
 
-The tree at commit 16 — the last of the delta — is the tree that serves the model, and that is checkable: [VERIFY.md](docs/pascal/VERIFY.md) gives the hashes and the commands. The commits after it rewrite seven comments, remove the material that does not belong in public, and add this documentation; none of them changes a statement. The commits are meant to be read, not bisected — the base has four compile breaks, and the last one is only cleared by the fifteenth.
+The tree at commit 16 — the last of the delta — is the tree that serves the model, and that is checkable: [VERIFY.md](docs/pascal/VERIFY.md) gives the hashes and the commands. The commits after it rewrite comments and remove the material that does not belong in public, and add this documentation; none of them changes a statement. The commits are meant to be read, not bisected — the base has four compile breaks, and the last one is only cleared by the fifteenth.
 
 ## Documents
 
