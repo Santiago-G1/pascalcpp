@@ -8,7 +8,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-MODEL=${MODEL:-/mnt/fast/models/Qwen3.8-27B-Q6_K.gguf}
+MODEL=${MODEL:-/models/Qwen3.8-27B-Q6_K.gguf}
 # the repo keeps the corpus in p100-handoff/; the release bundle ships it beside this script
 if   [ -f p100-handoff/ppl-orig.txt ];           then CORPUS=p100-handoff/ppl-orig.txt
 else CORPUS=tools/perplexity-gate-corpus.txt; fi

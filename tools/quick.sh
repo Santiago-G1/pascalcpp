@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 cmake --build build-opt --target ggml-cuda llama-bench -j 14 2>&1 | grep -E 'error|warning: .*mmvq' || true
 # prints the median and min of 15 passes; the first pass after load is dropped
-run() { env GGML_CUDA_P2P=1 "$@" ./build-opt/bin/llama-bench -m /mnt/fast/models/Qwen3.8-27B-Q6_K.gguf \
+run() { env GGML_CUDA_P2P=1 "$@" ./build-opt/bin/llama-bench -m /models/Qwen3.8-27B-Q6_K.gguf \
           -sm tensor -fa 1 -ctk q4_0 -ctv q4_0 -p 5 -n 0 -ub 5 -b 5 -d 2048 -r 16 -o jsonl 2>/dev/null \
         | python3 -c 'import json,sys,statistics as S
 for l in sys.stdin:

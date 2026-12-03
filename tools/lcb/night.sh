@@ -4,7 +4,7 @@
 # Hard deadline so phase B cannot eat the morning.
 set -uo pipefail
 S="$1"; DEADLINE="$2"   # DEADLINE as epoch seconds
-B=/home/kaden/llama-opt/tools/lcb/bench.py
+B=/opt/llama.cpp/tools/lcb/bench.py
 log(){ echo "$(date +%H:%M:%S) $*" >> "$S/night.log"; }
 
 health(){ curl -s --max-time 20 http://127.0.0.1:8080/health 2>/dev/null | grep -q ok; }
@@ -12,7 +12,7 @@ revive(){
   health && return 0
   log "server down -> restart"
   p=$(ps -eo pid,comm --no-headers | awk '$2=="llama-server"{print $1}'); [ -n "$p" ] && kill $p; sleep 10
-  setsid bash -c 'env GGML_CUDA_P2P=1 LD_LIBRARY_PATH=/home/kaden/llama-opt/build-opt/bin /home/kaden/llama-opt/build-opt/bin/llama-server -m /mnt/fast/models/Qwen3.8-27B-Q6_K.gguf -sm tensor -fa 1 -ctk q4_0 -ctv q4_0 -ngl 99 -c 73728 --parallel 1 --spec-type draft-mtp --host 127.0.0.1 --port 8080 --no-warmup > '"$S"'/srv-big.log 2>&1' < /dev/null > /dev/null 2>&1 &
+  setsid bash -c 'env GGML_CUDA_P2P=1 LD_LIBRARY_PATH=/opt/llama.cpp/build-opt/bin /opt/llama.cpp/build-opt/bin/llama-server -m /models/Qwen3.8-27B-Q6_K.gguf -sm tensor -fa 1 -ctk q4_0 -ctv q4_0 -ngl 99 -c 73728 --parallel 1 --spec-type draft-mtp --host 127.0.0.1 --port 8080 --no-warmup > '"$S"'/srv-big.log 2>&1' < /dev/null > /dev/null 2>&1 &
   for i in $(seq 1 60); do sleep 5; health && break; done
   log "server back"
 }

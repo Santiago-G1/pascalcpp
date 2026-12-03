@@ -3,7 +3,7 @@
 # restarts the harness (with --resume) if it dies, exits when the run is done.
 set -uo pipefail
 S="$1"; TARGET="${2:-100}"
-SRV='env GGML_CUDA_P2P=1 LD_LIBRARY_PATH=/home/kaden/llama-opt/build-opt/bin /home/kaden/llama-opt/build-opt/bin/llama-server -m /mnt/fast/models/Qwen3.8-27B-Q6_K.gguf -sm tensor -fa 1 -ctk q4_0 -ctv q4_0 -ngl 99 -c 36864 --parallel 1 --spec-type draft-mtp --host 127.0.0.1 --port 8080 --no-warmup'
+SRV='env GGML_CUDA_P2P=1 LD_LIBRARY_PATH=/opt/llama.cpp/build-opt/bin /opt/llama.cpp/build-opt/bin/llama-server -m /models/Qwen3.8-27B-Q6_K.gguf -sm tensor -fa 1 -ctk q4_0 -ctv q4_0 -ngl 99 -c 36864 --parallel 1 --spec-type draft-mtp --host 127.0.0.1 --port 8080 --no-warmup'
 
 log(){ echo "$(date +%H:%M:%S) $*" >> "$S/supervise.log"; }
 

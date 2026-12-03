@@ -8,7 +8,7 @@ Three modes, all with qwen-server's GPU flags:
                        checkpoint instead of re-prefilling. Slow (one full prefill), no setup.
 
   --fill DIR           prefill the document once and save a slot snapshot at each depth into DIR
-                       (target and MTP draft state; several GB each, so put DIR on /mnt/fast).
+                       (target and MTP draft state; several GB each, so put DIR on /scratch).
 
   --restore DIR        for each snapshot in DIR: restore it (seconds), ask a question, measure.
                        The snapshot prompt is an exact token prefix of the question prompt, so
@@ -23,8 +23,8 @@ Usage: depth-bench.py <build bin dir> <out.jsonl> [--depths 2000,...] [--fill DI
 """
 import argparse, json, os, signal, subprocess, sys, threading, time, urllib.request
 
-MODEL = "/mnt/fast/models/Qwen3.8-27B-Q6_K.gguf"
-CORPUS = "/mnt/fast/p100-scratch/deep-corpus.txt"
+MODEL = "/models/Qwen3.8-27B-Q6_K.gguf"
+CORPUS = "/scratch/deep-corpus.txt"
 PORT = 8099
 FLOOR_MIB = 250
 
@@ -32,7 +32,7 @@ FLOOR_MIB = 250
 SERVER_ARGS = [
     "-m", MODEL, "-ngl", "99", "-sm", "tensor", "-fa", "1", "-ctk", "q4_0", "-ctv", "q4_0",
     "-c", "262144", "-b", "32768", "-ub", "2048", "-np", "1",
-    "--mmproj", "/mnt/fast/models/mmproj-Qwen3.8-27B-Q8_0.gguf",
+    "--mmproj", "/models/mmproj-Qwen3.8-27B-Q8_0.gguf",
     "--spec-type", "draft-mtp", "--spec-draft-n-max", "4", "--spec-draft-p-min", "0.2",
     "-ngld", "99", "-ubd", "64", "-ctkd", "q4_0", "-ctvd", "q4_0",
     "--jinja", "--temp", "1.0", "--top-k", "20", "--top-p", "0.95", "--min-p", "0.0",

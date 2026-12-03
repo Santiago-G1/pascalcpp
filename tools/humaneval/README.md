@@ -26,10 +26,10 @@ loads in ~6 s and answers /health. Smoke test was interrupted before running.
 
 ## Notes / traps
 - serve.sh routes through each build's own libs (the RUNPATH trap: see
-  tools/runbuild.sh). `head` = build-opt; `stock`/`prefix` = /mnt/fast snapshots.
+  tools/runbuild.sh). `head` = build-opt; `stock`/`prefix` = /scratch snapshots.
 - Generated code runs under bwrap: --unshare-net, tmpfs /tmp, 20 s timeout.
   Never run these completions unsandboxed.
 - temperature 0. The chat template emits reasoning; bench.py strips <think>...</think>.
-- /mnt/fast was mounted READ-ONLY (fuseblk ro) on 2026-09-11, so scratch output
+- /scratch was mounted READ-ONLY (fuseblk ro) on 2026-09-11, so scratch output
   must go to / or the scratchpad. Snapshots there are still readable.
 - Compare with McNemar on discordant pairs, not by eyeballing the two percentages.

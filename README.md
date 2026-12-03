@@ -26,14 +26,14 @@ Two Tesla P100-PCIE-16GB (GP100, sm_60), CUDA 12.8. Every number on this page wa
 
 | Constraint | Consequence |
 |---|---|
-| **No P2P between the cards.** Tensor split exchanges every layer through the host | The AllReduce is 64 exchanges × ~29 µs = **1.86 ms/token**, against a floor of ~1.7 ms. Nine attempts on its own knobs measured flat |
+| **No P2P between the cards.** Tensor split exchanges every layer through the host | The AllReduce is 64 exchanges × ~29 µs = **1.86 ms/token**, against a floor of ~1.7 ms. Five separate nulls on its own knobs measured flat |
 | **GPU0 is on PCIe Gen3 x16, GPU1 on the PCH's Gen2 x4**: 9.96 vs **1.50 GB/s** pinned copies (75 copies with a sync each) | The recurrent state is split 1:1, so half of every save crosses the x4 link: **139 ms to save + 86 ms to restore** per turn |
 | **The board has no free PCIe slot.** GPU1 cannot be moved to an x16 slot, now or later | The x4 link is a permanent floor, not a configuration mistake. "Put the card in the other slot" is not available |
 | **16 GiB per card, and the context is a requirement, not a tuning** | 262144 tokens at q8_0 KV = 8.7 GiB on top of 16.6 GB of weights: 13.6 / 14.4 GiB used at rest, 13.9 / 14.6 after the first long prompt. The KV must stay `q8_0` or `f16` |
 | **One user, one slot** | No batching under load, no multi-tenant numbers. Throughput here is latency, not aggregate |
 | Achievable bandwidth is ~605 GB/s per card, not the 732 on the sheet; long prefill runs against the power cap (~1290 MHz at 175 W) | Decode runs at 87-93 % of its measured floor. There is no bandwidth left to win |
 
-The measurement rules that follow from this hardware are in [METHOD.md](docs/pascal/METHOD.md), and they matter as much as the numbers: fixed seed, three repetitions, ABBA, temperature recorded, and **any delta below ~2 % is not code**.
+The measurement rules that follow from this hardware are in [METHOD.md](docs/pascal/METHOD.md), and they matter as much as the numbers: fixed seed, three repetitions, ABBA, temperature recorded. A change under **1.5 %** is not adopted, and with the cards' temperature uncontrolled anything under ~2 % is not code in the first place.
 
 ## What works, and what does not
 
@@ -62,7 +62,7 @@ The full list, with file and line references, is in [KNOWN-ISSUES.md](docs/pasca
 +   the build fix and the documentation
 ```
 
-The tree at the last code commit is the tree that serves the model, and that is checkable: [VERIFY.md](docs/pascal/VERIFY.md) gives the hashes and the commands. The commits are meant to be read, not bisected — the base has four compile breaks, and the last one is only cleared by the fifteenth commit.
+The tree at commit 16 — the last of the delta — is the tree that serves the model, and that is checkable: [VERIFY.md](docs/pascal/VERIFY.md) gives the hashes and the commands. The commits after it rewrite seven comments, remove the material that does not belong in public, and add this documentation; none of them changes a statement. The commits are meant to be read, not bisected — the base has four compile breaks, and the last one is only cleared by the fifteenth.
 
 ## Build
 

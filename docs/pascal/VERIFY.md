@@ -8,7 +8,7 @@ The claim in the root [README](../../README.md) is that the code here is the tre
 |---|---|---|
 | snapshot of the base, Kmic-68's `0162ff450`, minus the machine's private notes | `9cc8c24` | `bca86cde3d28a87dee2b9b8f0b65b0d0c3120ce4` |
 | the production delta applied — **this is the code that runs** | `b71375e` | `7ff2f33443042e1b6748590802a446a43c40dc4f` |
-| the build fix and the documentation | the commits after it | — |
+| the build fix, the publication cleanup and the documentation | the commits after it | — |
 
 ```sh
 git rev-parse 9cc8c24^{tree}
@@ -34,6 +34,8 @@ The code is the production tree except for these, all deliberate:
 - Four strings in `p100-docs/DUAL-GPU-2XP100.md` and one in `common/speculative.cpp` are redacted for the same reason.
 - One comment in `common/speculative.cpp` describes the draft-depth defaults wrongly in production (`0/1` means "off", not "one token deep"); here it says what the code does.
 - The build fix in `scripts/ui-assets.cmake` is not in production: without it a clean build directory cannot compile `llama-server` when a partial asset tree is present, and embedding that tree would ship a broken page.
+- Seven comments in the delta were rewritten to read as documentation rather than as notes to the author. Comments only: no statement changes, and the tree at commit 16 is still the anchor above.
+- The harness scripts under `tools/` had the original author's home and mount paths baked in; they now carry neutral ones (`/opt/llama.cpp`, `/models`, `/scratch`).
 - The documentation.
 
 Nothing else. `git diff 9cc8c24 b71375e` is the whole delta: 56 files of C/C++/CUDA plus the CMake lists.

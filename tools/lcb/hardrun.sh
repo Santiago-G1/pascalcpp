@@ -2,10 +2,10 @@
 # Extend the hard tier from n=7 toward n=30. Resumable, supervised, deadline-bounded.
 set -uo pipefail
 S="$1"; DEADLINE="$2"; TARGET="${3:-30}"
-B=/home/kaden/llama-opt/tools/lcb/bench.py
+B=/opt/llama.cpp/tools/lcb/bench.py
 log(){ echo "$(date +%H:%M:%S) $*" >> "$S/hardrun.log"; }
 health(){ curl -s --max-time 20 http://127.0.0.1:8080/health 2>/dev/null | grep -q ok; }
-SRVCMD='env GGML_CUDA_P2P=1 LD_LIBRARY_PATH=/home/kaden/llama-opt/build-opt/bin /home/kaden/llama-opt/build-opt/bin/llama-server -m /mnt/fast/models/Qwen3.8-27B-Q6_K.gguf -sm tensor -fa 1 -ctk q4_0 -ctv q4_0 -ngl 99 -c 73728 --parallel 1 --spec-type draft-mtp --host 127.0.0.1 --port 8080 --no-warmup'
+SRVCMD='env GGML_CUDA_P2P=1 LD_LIBRARY_PATH=/opt/llama.cpp/build-opt/bin /opt/llama.cpp/build-opt/bin/llama-server -m /models/Qwen3.8-27B-Q6_K.gguf -sm tensor -fa 1 -ctk q4_0 -ctv q4_0 -ngl 99 -c 73728 --parallel 1 --spec-type draft-mtp --host 127.0.0.1 --port 8080 --no-warmup'
 log "START target=$TARGET deadline=$(date -d @$DEADLINE '+%H:%M')"
 while [ "$(date +%s)" -lt "$DEADLINE" ]; do
   d=$(python3 -c "import json;print(len([r for r in json.load(open('$S/lcb_hard.json')) if 'ok' in r]))" 2>/dev/null || echo 0)

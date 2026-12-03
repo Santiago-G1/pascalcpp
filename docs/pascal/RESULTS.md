@@ -61,7 +61,7 @@ Each of these was implemented or configured, measured, and discarded. They are l
 | `ctx-checkpoints 0` | turn −53 %, but the next turn reprocesses the conversation (~5 s) |
 | Evicting the superseded checkpoint | the server already replaces the index, but still copies twice; the guard never fires |
 | Caching the state in VRAM (`ON_DEVICE`) | works, but **2.1× slower** (770 vs 358 ms): the `mbufs` machinery dominates, not the synchronisations |
-| Batching the state copies | restores 136 → 104 ms, but the user-facing turn does not move (355 vs 358) |
+| Batching the state copies | restores 136 → 104 ms in that run (the per-turn accounting above, 139 + 86, comes from a different pair of runs), but the user-facing turn does not move (355 vs 358) |
 | Porting GDN replay (#31669) | −289 MiB VRAM and a latent bug fix, **not** latency; it would grow the checkpoint by ~10 MiB and add 144 transfers |
 | Moving GPU1 to an x16 slot | impossible: the board has no free PCIe port |
 
