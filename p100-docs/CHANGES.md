@@ -1,0 +1,380 @@
+# Changes
+
+Every code change in the fork, grouped by what it touches. Measurements are on 2x Tesla
+P100-PCIE-16GB, Qwen3.8-27B Q6_K, q4_0 KV cache, `-sm tensor`. [`../OPTLOG.md`](../OPTLOG.md) has
+the attempt-by-attempt record, including everything that was reverted.
+
+## 1. `mul_mat_vec_q`: the decode matvec
+
+Most of decode time is spent here. Together these took decode from **17.51 to ~31 t/s**.
+
+| commit | change | effect |
+|---|---|---|
+| `b44f8fe6f` | Pascal launch geometry (warps and rows per block) | the first sm_60 tuning pass |
+| `2bb2264dd` | drop `__vsubss4` from the Q6_K/Q3_K dot products | sm_60 emulates it in 9 instructions. A bias trick folds the subtraction into shifts that were needed anyway |
+| `4d9dbeb34` | stage the weights `x` through shared memory | every block type is 2 mod 4 bytes, so direct reads need split 16-bit loads. Staging keeps global reads aligned |
+| `a277ff94f`, `e97421a3d` | `vdr` 2, then 4, for Q6_K; geometry moved into the source | scales and q8_1 metadata fetched once per four lanes |
+| `be811a6d1` | stage in 16-byte units | ~4x fewer global loads and shared stores |
+| `62d9e35f1` | accumulate a whole `vdr` group as an integer before scaling | fewer int→float conversions; rounds less often, so slightly more accurate |
+| `090f53560` | reuse the q8_1-quantized activation across calls | it was being requantized per call |
+| `c718d1860` | stage the q8_1 activation through shared memory | **the largest single win.** Every block re-reads the activation, so it, not the weights, sets the cost |
+| `dd0e5289b`, `f3cb02935`, `2c1f89b12` | multi-column (speculative) path: per-warp rows, 16-row blocks, block-wide staging | |
+| `c3aaef65e` | vectorised Q6_K dequant | bit-identical, 11 → 6 memory instructions per thread |
+
+The DP4A emulation (sm_60 has no `__dp4a`) is 8 instructions via PRMT + XMAD.H1, and bit-exact.
+
+## 2. Flash attention: the tile kernel
+
+| commit | change | effect |
+|---|---|---|
+| `3f49203da` | **dequantize the q4_0 KV tile straight into shared memory** | `launch_fattn` was converting the *entire* KV cache to f16 on every call: 4.15 ms per call at 262144 context. **9242 → 6213 µs**, and 512 MiB per GPU of staging freed. Numerically equal to upstream's conversion for every finite scale |
+| `b574f0b98` | don't reserve f16 staging when the tile kernel reads q4_0 directly | the 512 MiB |
+| `88211649b` | `hfma2` in the tile loader | |
+| `5fc820f9d`, `2127ac5bf`, `da3bddaeb` | fold the whole GQA-6 group into one block (vec, tile, two-column) | the KV cache is read once per group instead of once per head |
+| `8599fe022` | exact-fit tile for the MTP verify batch | a 5-token verify was padded to two 4-token tiles, so 37% of the work was padding. A 36-column tile fits. **1.24x** on that shape |
+| `5ea4b2712` | `nbatch_K = 128` on the narrow GQA-6 tiles | 1691 → 1518 µs. Applied only where it helps: it's 17% worse on the wide tile |
+| `edc7980bf` | **fold fp16 accumulation into fp32 once per tile** | the output accumulated over the whole cache in `half2`: a quarter-million adds in an 11-bit mantissa. **8.7x more accurate at depth, for 2.4%**, and the error no longer grows with context |
+| `43543917b` | give `launch_fattn` the vec kernel's real KV tile size | short contexts were using a twelfth of the SMs |
+| `961e63c18` | read each q4_0 byte once in the tile loader | two threads each loaded the same byte and kept half. **−13.1% decode time at 262144** |
+| `c6f5211f4` | magic-number dequant (OR the nibble into `1024.0h`, subtract 1032) | no convert instruction. **−16.5% at 262144**, bit-identical over all 65536 scales × 256 bytes |
+
+Reverted for accuracy: `7c77a2b80` accumulated the KQ dot product in `half2`. It was 20% faster
+and perplexity couldn't see it, but it rounds measurably more (RMS error ×1.22, as predicted by
+where the second rounding lands). Details in FINDINGS.
+
+## 3. GEMM attention for long-context prefill
+
+A cuBLAS-GEMM attention path for pre-Volta, on by default at batch ≥ 128 and KV ≥ 4096
+(`GGML_CUDA_FA_GEMM=0` turns it off). At these shapes the tile kernel reaches 18.6% of fp16 peak,
+while cuBLAS reaches 13-15 TFLOPS. With a q4_0 cache, the cuBLAS calls inside this path have since
+been replaced by the fold kernels (§12, §14); `GGML_CUDA_FA_FOLD=0` brings them back.
+
+| commit | change |
+|---|---|
+| `738022bda` | the path itself |
+| `0f5b88954`, `dbbee401a`, `0b0e16a03` | alias P onto S; PV GEMM in f16; one GEMM call instead of a GQA batch |
+| `d85d55edd` | skip all-masked chunks, decided on the GPU |
+| `a7cdad458` | PV requests cuBLAS `ALGO4`. The default picks a long-chain fp16 kernel; ALGO4 has 3.4x lower error |
+| `fbf220c10` | decline mask shapes the path can't honour |
+| `619b6031e` | restore the fp16 overflow guards; q4_0 tile bias in integer |
+
+## 4. Tensor parallel across the two cards
+
+| commit | change | effect |
+|---|---|---|
+| `27961ce6c` | peer copies on a dedicated stream, so both directions overlap | also introduced a race, fixed in §6 |
+| `e5c264b71` | ship partials as f16 when lossless; pipeline the delta-net reduction | half the bytes over PCIe |
+| `dce17bf1b` | decide f16 compression per exchange, from the matmul's actual compute type | matters for mixed-type models and for architectures that force fp32 there |
+| `1b29f55de` | walk `gated_delta_net` addresses instead of recomputing them | |
+
+Upstream's internal AllReduce stays off on Pascal. It measured 17% slower here, because these are
+PCIe cards and it assumes NVLink.
+
+## 5. cuBLAS precision
+
+| commit | change | effect |
+|---|---|---|
+| `fccdafca1` | Pascal fp16 prefill matmuls request `CUBLAS_GEMM_ALGO6` | the default picks a long-chain fp16 accumulator from ~256 rows up. ALGO6 is **10x more accurate at every shape measured**, and 63% faster at pp512 |
+| `55e496262` | revert ALGO3 for wide GEMMs | it reassociated with no precision argument behind it |
+
+## 6. Correctness fixes
+
+Four of these fix bugs the fork itself introduced. Neither data race was visible to
+`test-backend-ops`.
+
+| commit | bug | evidence |
+|---|---|---|
+| `cb6024e6b` | the GEMM attention softmax wrote probabilities over scores it was still reading | in-op self-check: 3-6 of 2240 launches differed in place, 0 of ~6700 out of place |
+| `13b24fe27` | the same path accumulated its output in place | made out of place |
+| `b67848c64` | a tensor-parallel peer copy could overwrite the all-reduce buffer before the other card had read it. It hit decode and MTP, not only prefill | with the race forced, MTP produced different text at 43% acceptance instead of 79%. The fix costs 0.7% of decode |
+| `5d479e6f8` | CUDA graphs captured the q8_1 buffer pointer without tracking it | graphs-on output is byte-identical to graphs-off across 61 replays |
+| `c1f7f4b00` | 16 bytes of slack for the mmvq staging over-read | |
+| `24290a858` | mmvq row guards bounded by the wrong stride | |
+| `9e99d468f` | fastdiv domain guards at 2^32 instead of 2^31 | |
+| `fe0e5c811` | restore bit-identical output in the norm kernels | |
+| `194190ef7` | the same-GPU copy between two virtual devices didn't wait for its reader | fixed by reading the code; no test exercises it |
+| `fd560af8d` | an empty tensor-parallel slice was zeroed by multiplying by 0.0f, which keeps NaNs | fixed by reading the code; the branch never runs on this model |
+
+## 7. CUDA graphs and speculative decoding
+
+| commit | change |
+|---|---|
+| `b302163d6` | allow CUDA graphs on Pascal, opt-in with `GGML_CUDA_GRAPHS_PRE_VOLTA=1`. +6.7% on the MTP path, −2% on plain decode |
+| `74de4a1bd` | `-ubd`: a separate ubatch for the draft context |
+
+## 8. Tests
+
+`282918f2e`, `cffc2b191`, `2f50214e1`, `232797c00`, `33ff1a5ba` and `a8f1ee60d` add FLASH_ATTN_EXT
+cases at the shapes this fork runs, out to the real 262144 context. That shape had no coverage
+before, which is how the fp16 accumulation error in §2 went unnoticed.
+
+## 9. Upstream merges
+
+### 2026-09-22: upstream `f46bc30cb`
+
+502 upstream commits since the fork point `f280b2698`, including new model architectures,
+sparse flash attention, and reworked speculative decoding. Four files conflicted. Resolving them
+safely took more than the conflicts:
+
+- **`fattn-tile.cuh` (merged cleanly, but wrong).** Upstream added a `use_sparse` parameter to
+  `launch_fattn` before `warp_size`. Our GQA-6 tile launch passed `warp_size` positionally, so
+  the `int` bound to `use_sparse` and switched sparse attention on in Qwen's q4_0 attention path.
+  It compiled without a warning. On this model it would have aborted on an assert at the first
+  attention call; on a model that sets a sparse KV hint, it would have run the wrong kernel.
+  Fixed, and every `launch_fattn` call was checked for arity.
+- **`convert.cu`.** Upstream landed the same vectorised f32↔f16 cast as ours (`17455ce35`). Theirs
+  is kept and ours dropped. Same per-element cast, so the output is bit-identical.
+- **`ggml-cuda.cu`.** Upstream's cuBLAS compute-type rule now depends on the batch width (`src1`),
+  for BF16 on older GPUs. The fork had moved that rule into a helper that the tensor-parallel
+  compression check also calls. The helper now takes `src1`, so both callers agree.
+- **`fattn-vec.cuh`, `test-backend-ops.cpp`.** Both sides' changes kept.
+- `GGML_CUDA_FA_ALL_QUANTS` is deprecated upstream. Builds use `GGML_CUDA_FA_QUANTS=all`.
+
+Checked unchanged: the DP4A emulation (byte-identical), the Pascal mmvq geometry and staging,
+the Q6_K/Q3_K dot products, the direct-q4_0 tile path, GEMM attention dispatch, and `-ubd`.
+
+**The output changed slightly, on purpose.** Upstream `5fdfa6282` corrects the gated delta-net
+q/k normalization from `x / max(‖x‖, eps)` to the reference `x · rsqrt(Σx² + eps)`, the form
+flash-linear-attention, transformers, vLLM and SGLang all use. That moves the logits by a mean
+KL divergence of 0.0015 and leaves perplexity unchanged. With that one change reverted as a
+diagnostic, the merged build reproduces the pre-merge logits exactly (KLD < 1e-5, 100% identical
+top tokens), so everything the fork computes survived the merge unchanged. Decode speed is also
+the same either way.
+
+| gate | before (shipped build) | after |
+|---|---|---|
+| `tg256`, cold cards, back to back | 30.76 ± 0.18 | 30.57 ± 0.20 |
+| perplexity | 2.6097 ± 0.0198 | 2.6101 ± 0.0198 |
+| KL divergence vs before, 8 chunks | — | 0.0015 mean, 98.6% same top token (all from `5fdfa6282`) |
+| `test-backend-ops` | 14593/14593 | 16180/16180, both GPUs |
+
+## 10. Real-world MTP speed, and decode at depth (2026-09-22/23)
+
+Measured through `llama-server` with the production flags (`qwen-server`'s, MTP on, sampling
+at `--temp 0.3 --top-k 20`), from saved slot snapshots at 2k, 16k, 64k, 128k and 260k context.
+The metric is milliseconds per MTP cycle (one verify, one catch-up and the draft steps), since
+tokens per second also depend on how many drafts the text happens to accept. `tools/depth-bench.py`
+does the filling, the snapshots and the measuring. OPTLOG attempts 177-190 have the details,
+including what was reverted.
+
+| commit | change | effect |
+|---|---|---|
+| `f7312ff1f` | **q4p: an fp32 flash-attention kernel for 1-5 tokens over the q4_0 cache.** Dequant is 2 instructions per value straight into fp32 (PRMT the nibble into a float's mantissa, one FADD), each value is reused by all 6-30 query rows, and Q, products and sums stay fp32 | at 262144: 1225 → 1001 µs (1 token), 4882 → 4307 (5 tokens). Half the per-op error of the tile kernel |
+| `04e9262d1` | 1 row per block for small q6_K matrices at 2-8 columns | the 5120x24 delta-net matmul at 5 columns: 35 → 10.7 µs |
+| `45d466bea` | radix-select top-k when CUB has no DeviceTopK | a 200k-entry row: 136 → 71 µs |
+| `66bbd1212` | **the samplers pick the top k straight from the logits** when nothing ahead of top-k in the chain can reorder them | under `-sm tensor` both the draft and verify samplers run on the CPU. Each sample built and partially sorted a 248k-entry array (~650 µs); one SSE2 scan takes 36. **−3 to −5 ms per cycle (4-5%)**, with byte-identical output |
+| `2bc1a9ac0` | **q4p hides its memory latency.** The softmax denominator leaves the PV loop (4 of 8 warps were adding into it, divergent, at every position), and the freed registers load V one position ahead and the next chunk's K during PV | at one block per SM it waited on memory. In the server at 260k: 5 tokens 4.165 → 3.906 ms, 1 token 1.071 → 1.016. MTP cycle −2.8% at 260k |
+| `a8b274ea6` | **tensor-parallel graph rebuilds in ~20 ms instead of ~45.** The meta backend's split-state cache and tensor map are hashed, looked up once, and their scratch pooled; `GGML_BACKEND_META_MAX_DEVICES` 16 → 4 shrinks the split state it copies thousands of times per rebuild | the target graph rebuilds whenever the batch shape changes: a new prompt, a KV size step, a different verify width. Byte-identical output |
+| `f9152a548` | slot save/restore also saves the MTP draft context | a restored slot drafts at full acceptance |
+| `8736a7ef3` | **fixed-width verify, and a draft length that follows the depth.** The server pads a short draft to `n_max`, so the verify graph keeps one shape and is never rebuilt, and declares the real token count per decode (`llama_set_n_active_tokens`). The q6_K matvec and the q4p attention then compute only the real tokens, exactly what a narrower graph gives them. With width changes free, the MTP draft also stops once the product of its top-1 probabilities falls below 0.3 from 48k context on (0 below 16k, a ramp between) | ABBA, 8 requests per arm: 2k 40.5 → 41.1, 64k 30.0 → 34.0, 128k 28.7 → 30.6, **260k 20.9 → 24.3 t/s (+16%)**. Byte-identical text when draft lengths do not vary. `LLAMA_SPEC_PAD=0` turns it off, `LLAMA_SPEC_P_CUM=<p>` fixes the threshold |
+| `1f6a8681a`, `2dfb4ae4f` | single-sequence fast path for the first row of the KQ mask: read only the 4-byte cell position, vectorized, instead of each cell's 32-byte sequence set. The second commit makes it run under M-RoPE (Qwen3.5's 2-D positions, rechecking only the cells at the token's own position) and for non-causal masks | the mask fill was ~10% of the server's host thread at 260k. MTP cycle −1.5% at 64k, −2.2% at 128k, −3.7% at 260k; a draft step at 260k 5.2 → 4.3 ms. Byte-identical output (`LLAMA_KQ_MASK_FAST=0` to compare) |
+| `34a9545a5`, `fe9b48d87`, `8ea46770a` | `GGML_CUDA_OP_PROFILE=1`, `LLAMA_UBATCH_PROFILE=1`, `LLAMA_SPEC_PROFILE=1`, `LLAMA_SPEC_LOG=<path>`, and `tools/pmp` | per-op GPU times, host phases per ubatch, MTP step times, a per-cycle draft log, and a sampling CPU profiler for when `perf` is locked. All off by default |
+
+**Why the MTP cycle costs what it does.** An nsys trace at 2k context shows ~64 ms of GPU work in
+a ~72 ms cycle. The 5-token verify is 56.8 ms of it, and that is almost all the 5-column q6_K
+matvec, which is at its floor for exact arithmetic (OPTLOG 179 and 187). The rest is host time:
+sampling, which this round cut in half, plus graph rebuilds in the draft context and synchronous
+input uploads. Deeper in, attention takes over. At 260k about half of each cycle is 17 q4p calls.
+
+**Draft length.** The draft model's top-1 probability is well calibrated here: a drafted token
+with p 0.5-0.6 is accepted 54% of the time, 0.9-1.0 95%. A rule that stops drafting once the
+product of those probabilities falls under a threshold only pays where a verify token is
+expensive. At 2k a verify of 2/3/4/5 tokens costs 46/53/58/64 ms, so a shorter draft loses more
+tokens than it saves time. At 260k it costs 75/91/106/~120 ms and the rule gains 10-16%.
+Without the fixed-width verify each change of width rebuilt the 64-layer graph (~26 ms:
+1.8 ms graph build, 15 ms scheduler allocation, 9 ms meta subgraphs), which ate the gain. A
+cost-aware rule that learned the verify times online did worse than the plain threshold
+(OPTLOG 198).
+
+**`--spec-draft-n-max`.** Before the depth-scheduled draft length, drafting almost never stopped
+early at `--spec-draft-p-min 0.2`, so every verify was `n_max + 1` tokens wide, and n_max 3 was
++17% at 260k (24.1 against 20.6 t/s) but −3% at 2k. The draft rule now shortens drafts at depth
+by itself, so `qwen-server` keeps 4.
+
+## 11. fp16 math with an accuracy fix, and the MTP cycle (2026-09-24/25)
+
+The P100 runs fp16 multiply-adds (HFMA2) at twice the fp32 rate, but plain fp16 accumulation is
+noisy. Every kernel here keeps fp16 *products* and moves the running sums into fp32 every few dozen
+values, so the error stops growing with the length of the sum. The half-to-float step is done with
+integer instructions (shift and mask, the rebias folded into a later multiply), because the F2F
+conversion runs at a quarter rate on sm_60. Quantized values enter as exact small integers
+(PRMT builds half 1024 + n, one subtraction leaves n exactly). OPTLOG attempts 201-222.
+
+| commit | change | effect |
+|---|---|---|
+| `5b46e14ca` | serving uses the model card's sampling (`--temp 1.0 --top-k 20 --top-p 0.95 --min-p 0.0`) | every MTP figure before it was measured at temp 0.3 |
+| `dbe945b03`, `eb1bf26fe` | **sampled MTP drafts, verified with the speculative-sampling rule** (accept with min(1, p/q), else draw from the normalized residual) | lossless: the output distribution is the target's. +15% tokens per cycle at 2k, +8% at 260k |
+| `ef660212c` … `6554f989d` | **fp16 q6_K matvec for the 2-5 token verify** (`mmvq-f16.cu`): exact 6-bit weights, power-of-2 prescaled activations, short HFMA2 chains folded to fp32 | verify pass −7-10%; NMSE vs fp64 4.6e-7, where the q8_1 integer path gave 1.3e-4; verify-path KLD vs fp32 0.00354 → 0.00162 |
+| `25ff35ec5`, `75f93da7b`, `2b511b10f`, `e7a59fb1b` | q4p: the 5-token verify over half the GQA group per block, DPT 8, parallel softmax denominators | 5-token call at 260k 3.55 → ~2.95 ms in the server |
+| `c4742ebe2` | the MTP catch-up pass stores K/V only | −4 ms per cycle at 260k |
+| `5d27ef852` | CUDA graphs for single-token graphs only (`GGML_CUDA_GRAPHS_PRE_VOLTA=3`), the serving default | the draft steps without the VRAM cost of graphing the verify |
+| `4593db3cf`, `2948e24bf`, `463420e47`, `4cb43bf86` | delta-net state and conv-state read in place, a flat concat, batched conv-state snapshots | ~−1.5 ms per verify |
+| `ebc43ddf6`, `3ba045898`, `beee227db`, `b3f30b544` | one sync per split for inputs, async host-input uploads, a one-pass SSE2 mask fill | host time per cycle |
+| `fc1c9056f` | **prefill GEMM with fp16 products and fp32 accumulation** (`gemm-fold.cu`), replacing cuBLAS COMPUTE_16F on Pascal. 128x128 tiles, half2 chains folded every 256 values of K, XOR-swizzled smem. Matmuls under 1024 rows go to fp32 cuBLAS | matmul NMSE vs fp64 1.2e-5 → 1.4e-6. KLD vs an all-fp32 run 0.00152 → 0.00125 (fp32 with only a different summation order: 0.0006-0.001). Perplexity 2.6101 → 2.6096 (all-fp32: 2.6095). pp1024 −6%, less at depth |
+| `0be3a47d9` | **q4p attention in fp16 with fp32 folds** (decode and verify). QK: two KV positions per HFMA2, one chain per 32-dim block folded through the block scale. PV: P as half2, chains over dimension pairs folded every 32 positions | at 262144: 5-token verify 3128 → 2682 µs, 1 token 942 → 835. 260k MTP 25.93 → 27.11 t/s (ABBA, hot cards). Verify-path KLD vs fp32 unchanged (0.00115 → 0.00114) |
+
+**What is left of the distance to fp32.** With accumulation fixed, the remaining difference is
+the fp16 rounding of the *inputs* (weights and activations). Rounding either one alone in an
+otherwise fp32 GEMM gives the same KLD (~0.0011) as the fold kernel: at this model's sensitivity,
+any perturbation at fp16 resolution spreads to about that level, and fp32 with a different
+summation order lands at 0.0006-0.001. Removing input rounding would need a hi/lo split of the
+activations, i.e. twice the math.
+
+## 12. Decode and prefill at depth, round 2 (2026-09-25/26)
+
+Goal: 260k prefill 95-100 t/s, MTP decode 50 t/s at 2k and 30 t/s at 260k on hot cards, with no
+loss of accuracy. OPTLOG 223-228.
+
+| change | effect |
+|---|---|
+| fold-path prefill attention for a q4_0 cache (`fattn-gemm.cu`, fp16 HFMA2 with exact folds into fp32) | 262k x 1024 op 318 -> 270 ms; 260k prefill ~85 -> 100-108 t/s hot. KLD vs fp32 0.00125 -> 0.00122. `GGML_CUDA_FA_FOLD=0` = cuBLAS path |
+| q4p verify/draft attention: PV reduce-scatter, select-free shuffles, mask preload, packed Q/P smem rows, no chunk-end barrier (`fattn-q4p.cuh`) | 260k verify call 2.70 -> 1.93 ms per layer; draft call 0.96 -> ~0.8 ms. Verify KLD 0.00113 |
+| MTP draft head over the first 81920 tokens, q4_0 copy made at load (`LLAMA_MTP_DRAFT_VOCAB`, 0 = off) | draft step 2.05 -> ~1.4 ms. Lossless: every token is still verified against the full output |
+| fp16 q6_K verify matvec: scales once per warp, 7 blocks/SM when it saves a wave, 1 warp x 2 rows for 256-3071 rows | bit-identical; verify pass ~-2 ms |
+| launch fusions: residual ADD into RMS_NORM+MUL, delta-net gate and l2 norms, alpha/beta matvec epilogues, conv-state CONCAT+CPY, gated norm | bit-identical; ~330 fewer launches per verify pass |
+| host: fusion-check cache, 1-token attention inside the single-token CUDA graphs | draft-step enqueue 0.61 -> 0.45 ms |
+
+`qwen-server` kept `-ub 2048` for text only and switched to `-ub 1024` with `--mmproj`: with the
+draft head and the fold scratch, `-ub 2048` plus the vision projector left GPU0 162 MiB at 262k
+(§14's compact mask removed that limit). Tried and reverted: CUDA graphs for the verify
+(slower, +100 MiB), register prefetch in the big matvec (slower).
+
+## 13. Ideas from other projects, round 3 (2026-09-26)
+
+A survey of ik_llama.cpp, upstream llama.cpp, vLLM, TensorRT-LLM, SGLang, ExLlama, other P100 forks
+and papers, filtered to low-to-medium effort changes that keep the math exact. OPTLOG 230-235.
+
+| change | source | effect | math |
+|---|---|---|---|
+| one-kernel P2P AllReduce for decode/verify-sized tensor-parallel exchanges (`GGML_CUDA_AR_P2P=0` = off) | ik_llama.cpp `reduce.cu`, vLLM custom all-reduce | plain decode +1.3%, verify pass +1.0% | bit-identical |
+| FFN gate + up + SwiGLU in one fp16 verify matvec (`GGML_CUDA_FUSE_FFN_GLU=0` = off) | ik_llama.cpp fused up/gate | verify pass +2.1% | bit-identical |
+| scheduler resets only the hash entries it used | shinbunbun/llama-cpp-p100-patches #21 | host time per graph rebuild | exact (host only) |
+| block verification of sampled MTP drafts (`LLAMA_SPEC_BLOCK_VERIFY=0` = off) | Sun et al., arXiv:2403.10444 | +1.8% accepted drafts on the same drafts | same output distribution (proved; Monte Carlo checked) |
+
+Every change was checked against the shipped build: perplexity 2.6096 (identical), KLD at verify
+width identical to every printed digit, full op suite 16324/16324 on both GPUs. Against the shipped
+build, ABBA through the server: MTP cycle time 2k 56.6 -> 53.8 ms (-5%), 260k 90.1 -> 84.3 ms (-6%),
+prefill unchanged within noise (these changes don't touch prefill). Draft top-p
+(`LLAMA_SPEC_DRAFT_TOPP`) is available but showed no gain.
+
+## 14. Prefill, round 4 (2026-09-27 to 10-01)
+
+Goal: prefill at 260k toward 200 t/s, exact math only (no sparse or approximate attention).
+OPTLOG 236-272; `p100-handoff/GOAL-PREFILL300.md` has the analysis.
+
+| commit | change | effect | math |
+|---|---|---|---|
+| `1f92a1b48` | overlap the prefill tensor-parallel exchange with the matmul, in token chunks | pp2048 +4.5% | bit-identical |
+| `01f08ae73` | fold GEMM with cheaper bookkeeping | pp2048 +8.5% | same math |
+| `77e05601d` | chunked gated delta net for prefill | pp2048 +3.8% | KLD vs fp64 tied with the recurrence |
+| `4f261d20b` | fill the exchange wait with the next weights' dequant; gate/up paired; one-pass prescale | pp2048 ~465 -> ~478 | bit-exact |
+| `9f7b27a8f` | **compact causal KQ mask**: per-row prefix lengths instead of an n_kv x n_tokens f16 mask | `-ub 2048` now fits at 262k with vision (GPU0 732 MiB free, measured with the desktop on it) | bit-exact |
+| `26fc1e193` | fold attention skips fully masked tiles | | exact |
+| `c5d1110a2`, `dd24ec3b8` | warp-per-row RMS norm for short rows; tiled concat for the delta-net conv input | +0.9%, +0.3% | bit-exact |
+| `6339691f2`, `e7d85e3b5` | fold GEMM: register-bank-fixed SASS (`gemm-fold-u2-sass.h`), j-outer loop | +1.2%, +0.6% | bit-identical |
+| `cceb8641e` | SwiGLU fused into the fold GEMM's activation prescale | +0.5% | exact |
+| `a740e7c76` | fold attention in 2048-key chunks | 260k prefill +2.2% | KLD vs fp32 0.001175 -> 0.001172 |
+| `030210e2b`, `838b87d51` | `fa_fold_pv2`: PV on the fold GEMM's main loop | PV -14% at 262k | NMSE vs fp64 equal or better |
+| `05aa500bb`, `cda08dde0` | bank-fixed SASS for the fold attention kernels (`fattn-fold-sass.h`); QK loop j-outer | -1.2%, QK -2.3% | bit-identical |
+| `c704addc5`, `4fd8612ed` | server: prompt checkpoints skip the draft's state when it truncates by position; checkpoint buffers without zero fill, on huge pages | 260k prompt +5-6%; checkpoint 100 -> 49 ms | output identical |
+| `188086d8e`, `526106acd` | pin the MTP output buffer once at setup, not inside the first prompt | first 260k question ~148 -> ~153 t/s | host only |
+
+`tools/gate.sh` now also checks that both SASS headers match their kernel source
+(`u2cubin.py --check`, `facubin.py --check`).
+
+Against the 2026-09-26 release, same session, both with vision loaded:
+
+| | 09-26 release | this build |
+|---|---|---|
+| prefill at 260k, 1479-token prompt (1st / 2nd question) | 120 / 124 t/s (`-ub 1024`) | 153 / 155 t/s (`-ub 2048`) |
+| `pp2048` at 0 context, `-ub 2048` | 385 t/s | 493 t/s |
+| GPU0 free at 262k | 508 MiB | 792 MiB |
+| KLD vs fp32, mean / max (4 chunks) | 0.001215 / 0.134 | 0.001186 / 0.115 |
+| same top token as fp32 | 98.80% | 98.86% |
+
+The release can't run `-ub 2048` with vision at 262k (GPU0 ran out), so it is shown at its
+shipped `-ub 1024`. A full fill from empty to 260k measured 24.9 minutes of prefill (09-26
+release: ~29, from its depth table). QUICKSTART has the 2k-260k sweep.
+
+**What limits it now.** The three big prefill kernels (fold GEMM, QK, PV) run at the cards' 175 W
+power cap, not at an instruction limit: at the cap the clock settles at ~1290 MHz and they reach
+~13 TFLOPS. Removing yields or bank conflicts doesn't help, because the cost is energy per flop.
+At that cap, an estimated ~176 t/s is the ceiling at 260k with exact math.
+
+## 15. Every other quant type, and parallel requests (2026-10-02 to 10-04)
+
+Until here only Q6_K had Pascal-specific matvec code; every other weight type ran the stock paths.
+This round gives every type the same treatment, for one token (plain decode) and for 2-16 tokens
+(MTP verify, parallel requests, small batches).
+
+| commit | change | effect |
+|---|---|---|
+| `8a3c3f8cc` | Pascal single-token dot products for every other type (`vecdotq-p100.cuh`) | 8704x5120, µs: q4_0 72.6 → 55.5, q4_K 101 → 64, q5_K 112 → 77, q2_K 115 → 62, q8_0 113 → 98. Integer sums exact |
+| `7c1c7f76b` | the staging loop computes each row's addresses once | bit-identical; q6_K 82.5 → 79.9 µs, q5_K 77 → 74 |
+| `77a8866b9`, `ed4c783cb` | fp16 multi-token matvec for every type: exact integer weights, prescaled fp16 activations, short HFMA2 chains folded into fp32 (the q6_K method of §11), hand-scheduled per type | q5_K at 5 tokens 175 → 129 µs, q4_K 185 → 119, q2_K 145 → 107 |
+| `f93365954` | the fp16 path up to 16 tokens (two or three requests verifying together), instead of MMQ, which has no DP4A here | Q6_K whole-model pass at 10 tokens 398 → 92 ms, 15 tokens 457 → 149 |
+| `a306fb0b0` | a sweep over every type × 1-16 tokens × three shapes; routing per type from the data | no case more than 3% slower than before |
+| `f89e97f2e`, `76575198b` | q5_K: geometry per shape (no register spills past 8 tokens), and a fold per half-window at 7+ tokens | q5_K at 10 tokens 344 → 190 µs |
+| `37869efc9` | at 9-16 tokens, matrices under 1024 rows stay on the fp32 GEMM | see accuracy below |
+| `b6f340752` | **fix:** the fused norm+gate could overwrite its own input at some ubatch sizes | 256-384 token ubatches read PPL ~10^4. A shipped bug |
+| `a8e890c9c` | **fix:** the GDN state gather raced when one ubatch held several sequences | parallel prefill read wrong states (KLD 0.044) |
+
+Geometric mean of matvec time over 1-16 tokens and three shapes, new/old: mxfp4 0.58, iq1 0.71,
+iq3 0.72-0.74, iq2 0.78-0.84, q2_K 0.80, q4_K 0.81, q5_K 0.82, q8_0 0.84, q4_1 0.86, q3_K 0.89,
+q4_0 0.92, q5_1 0.92, iq4 0.98, q5_0 0.99, q6_K 1.00.
+
+Whole model, Qwen3.8-27B Q5_K_M, against the previous release on the same cards:
+
+| | previous release | this round |
+|---|---|---|
+| `tg256` (no MTP) | 26.7-27.0 t/s | **34.2-34.7 t/s** (+28%) |
+| server with MTP, one request | 34-40 t/s | **56-64 t/s** |
+| server with MTP, two requests at once (`-np 2`), each | 7.0-7.9 t/s | **30-38 t/s** |
+
+The server rows use the QUICKSTART flags with `-np 2 -c 262144`, the model card's sampling (temperature
+1.0, top-k 20, top-p 0.95) and short coding prompts, alternating builds (new, old, old, new). Draft
+acceptance was the same on both builds (0.55-0.7), so the gain is the matvec. `tg256` is ABBA with `-r 3`. The old build's two-request
+figure is MMQ without DP4A at 10 columns. Q6_K's own `tg256` reads 33.2 on cold cards (32.6 before).
+
+**Accuracy.** Against an exact (double) product of the same quantized weights, every type × the
+shapes 8704x5120, 5120x8704 and 512x5120 × 1-16 tokens is bit-identical to the previous release
+or more accurate: 960 cases, none worse (`p100-handoff/tools/mmvq-harness/acc-vs-release.cpp`).
+The single-token path stays an integer dot product; the gain is in the 2-16 token cases, where
+q8_1-quantized activations (NMSE ~2e-5 to 2e-4) give way to exact fp16 products (~5e-7). Q6_K is
+unchanged at 1-5 tokens (KLD 0 against the previous release at `-ub 1` and `-ub 5`).
+
+Whole model, KLD against an all-fp32 run (`GGML_CUDA_CUBLAS_COMPUTE_TYPE=f32 GGML_CUDA_FA_GEMM_PREC=32`,
+`-ub 2048`), 8 chunks x 4096 of the gate corpus, previous release / this round:
+
+| | `-ub 1` (decode) | `-ub 5` (MTP verify) | `-ub 10` (two requests verifying) |
+|---|---|---|---|
+| Q6_K | identical | identical | 0.001206 / **0.001107** (top-1 98.82 / **99.05%**) |
+| Q5_K_M | 0.002553 / 0.002591 (98.61 / 98.46%) | 0.002340 / **0.001229** (98.43 / **98.95%**) | 0.001198 / **0.001159** (98.84 / **99.01%**) |
+
+Q5_K_M at one token is the same within noise (± ~0.0001): its q5_K matvec error is equal to five
+digits (NMSE 2.8440e-5 both); the integer sums are exact and only the order of the final float adds
+changed. Maximum KLD is a single token and moves with rounding alone (Q5_K_M `-ub 1`: 1.73 → 0.42).
+
+## Known gaps
+
+- **`GGML_CUDA_DEVICES` above the physical GPU count isn't reproducible.** At 3 virtual devices,
+  4 of 8 identical runs gave NaN. It follows the GEMM attention path (`GGML_CUDA_FA_GEMM=0` is
+  stable 5 of 5). Two physical GPUs are bit-stable, so nothing that ships is affected. OPTLOG
+  attempt 153 §8c has the data.
+- **Prefill at depth is power-bound.** The fold GEMM and attention kernels hold the cards at their
+  175 W cap (§14). Faster code in the same instructions doesn't help; less energy per flop would.
+- **Attention at depth is compute-bound, not bandwidth-bound.** q4p (§10, §11) runs the 5-token
+  verify at 262144 in 2.68 ms per call with fp16 products; the cache read alone would take ~0.35.
+  It is at 255 registers and one block per SM, so what is left is latency, not arithmetic. Time
+  attention changes in the server: the op test runs attention alone at 1328 MHz, where the
+  server's power cap holds 1189 (OPTLOG 190).
+- **Prefill attention accumulation.** With a q4_0 cache the fold path (`GGML_CUDA_FA_FOLD`,
+  default on, OPTLOG 225) accumulates QK^T in fp16 chains of 128 summed in fp32, and PV in fp16
+  over 128 keys, fp32 across them. `GGML_CUDA_FA_FOLD=0` returns to the cuBLAS path (fp16 over the
+  whole 2048-key chunk); `GGML_CUDA_FA_GEMM_PREC=32` there is fp32 throughout.
+
+## Scope
+
+One model (Qwen3.8-27B: head size 256, GQA ratio 6), two PCIe P100s. The matvec work covers every
+weight type at the op level; whole-model checks are on Q6_K and Q5_K_M.
+Shape-specific changes are gated so other configurations take the stock path.
