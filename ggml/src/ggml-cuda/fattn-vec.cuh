@@ -131,6 +131,7 @@ static __global__ void flash_attn_ext_vec(
 
     const int sequence = blockIdx.z / (ne02/ncols2);
     const int head0 = blockIdx.z*ncols2 - sequence*ne02; // == (blockIdx.z % (ne02/ncols2))*ncols2
+    const int head  = head0 / ncols2; // unfolded Q head of the group (per-head masks)
     const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
     Q += nb03*sequence + nb02* head0              + nb01*ic0;
     K += nb13*sequence + nb12*(head0 / gqa_ratio);
