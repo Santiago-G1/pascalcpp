@@ -2862,8 +2862,8 @@ private:
 
         cur.id_task = id_task;
 
-        // A checkpoint a few tokens back restores the same state for a fraction of the price: the
-        // copy is ~90 ms and the next turn only re-evaluates those few tokens (~3 ms each).
+        // A checkpoint a few tokens back restores the same state for a fraction of the price of a
+        // new one; the next turn re-evaluates those few tokens. Sizes and timings are in docs/pascal/.
         {
             static const int64_t dedup = [] { const char * e = getenv("LLAMA_CKPT_DEDUP"); return e ? atoll(e) : 8; }();
             const int64_t n_tok = slot.prompt.n_tokens() - n_tokens_cur;

@@ -40,8 +40,8 @@ static __global__ void k_get_rows(
     }
 }
 
-// Q4_1 SoA storage: the qs planes come first (16 B per block) and the dm plane (4 B per block)
-// sits at the tensor's tail; see llama-model-loader.cpp. dm_row points at the row's dm entry.
+// Q4_1 SoA: each row stores its 16 B qs blocks first, then that row's 4 B dm entries.
+// dm_row points at the row's dm entry; see llama-model-loader.cpp for the repack.
 static __device__ __forceinline__ void dequantize_q4_1_soa(
         const void * __restrict__ qs_row, const void * __restrict__ dm_row,
         const int64_t ib, const int iqs, float2 & v) {
@@ -554,7 +554,7 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(src1->nb[0] == ggml_type_size(src1->type));
     GGML_ASSERT(dst->nb[0]  == ggml_type_size(dst->type));
 
-    // The SoA dm plane lives at the tensor's tail, so the kernel needs the total block count.
+    // The SoA dm entries follow the qs blocks of the same row, so the row length sets the offset.
     const int64_t nblocks_x = src0->type == GGML_TYPE_Q4_1_SOA ?
         (int64_t) (ggml_nbytes(src0) / ggml_type_size(src0->type)) : 0;
 

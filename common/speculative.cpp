@@ -1601,8 +1601,8 @@ static const float spec_iso_p1_think[24] = { 0.124f, 0.124f, 0.124f, 0.124f, 0.2
 // Draft length by depth. LLAMA_SPEC_NMAX_DEEP_AT > 0 enables the deep branch and the matching
 // DEEP value caps the length at and beyond that position; NEAR_AT > 0 with NEAR does the same
 // below it. Both are off by default, so n_max is untouched unless the caller sets them.
-// Measured on 2xP100: with the folded GQA-6 tile a 4-row verify costs the same as a 3-row
-// one, so n_max 3 wins +6.2 % at 90k and loses -10 % at 32k.
+// The measurements behind the switch are in docs/pascal/RESULTS.md: they depend on the
+// attention geometry and do not travel to another model unchanged.
 static int32_t spec_nmax_env(const char * name, int32_t def) {
     const char * e = getenv(name);
     return e ? atoi(e) : def;

@@ -1116,7 +1116,7 @@ static __global__ void mul_mat_vec_q(
     #pragma unroll
             if constexpr (type == GGML_TYPE_Q4_1_SOA) {
                 // per-device SoA: the qs plane of the segment is followed by its dm plane.
-                // Stage each block back into the interleaved 20 B form the production vec_dot
+                // Stage each block back into the interleaved 20 B form that the Q4_1 vec_dot
                 // expects; the dot is then bit-identical.
                 const size_t plane_off = (size_t) ncols_x * nrows_x / qk * 16;
                 const uint32_t * dm_plane = (const uint32_t *) ((const char *) vx + plane_off);

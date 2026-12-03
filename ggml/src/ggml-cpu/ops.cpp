@@ -5276,7 +5276,7 @@ static void ggml_compute_forward_get_rows_q(
     }
 }
 
-// Q4_1 SoA: the qs blocks are followed by the tensor-wide dm plane (4 B per block).
+// Q4_1 SoA: the qs blocks are followed by that row's dm entries (4 B per block).
 static void ggml_compute_forward_get_rows_q4_1_soa(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
