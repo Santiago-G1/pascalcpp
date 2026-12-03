@@ -3674,6 +3674,18 @@ private:
             if (all_idle) {
                 SRV_TRC("%s", "all slots are idle\n");
 
+                // release the physical VRAM the pools grew to during the request (opt-in)
+                static const bool trim_vram = [] {
+                    const char * e = getenv("LLAMA_TRIM_VRAM");
+                    return e && atoi(e) != 0;
+                }();
+                if (trim_vram) {
+                    llama_trim_vram(ctx_tgt);
+                    if (ctx_dft != nullptr) {
+                        llama_trim_vram(ctx_dft);
+                    }
+                }
+
                 metrics_flush_idle();
 
                 return; // skip further processing

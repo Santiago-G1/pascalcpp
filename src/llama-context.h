@@ -60,6 +60,9 @@ struct llama_context {
 
     void synchronize();
 
+    // release physical VRAM held by the backend pools; call when the context is idle
+    void trim_vram();
+
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
 

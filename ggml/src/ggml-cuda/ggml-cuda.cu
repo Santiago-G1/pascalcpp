@@ -603,6 +603,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
 struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     static const size_t CUDA_POOL_VMM_MAX_SIZE = 1ull << 35; // 32 GB
 
+    ggml_backend_cuda_context * ctx;
     int device;
     int physical_device;
     CUdeviceptr pool_addr = 0;
@@ -610,11 +611,11 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     size_t pool_size = 0;
     size_t max_size = CUDA_POOL_VMM_MAX_SIZE;
     size_t granularity;
-#if defined(GGML_USE_HIP)
     std::vector<std::pair<CUdeviceptr, size_t>> mappings;
-#endif
+    int64_t last_trim_us = 0;
 
-    explicit ggml_cuda_pool_vmm(int device) :
+    explicit ggml_cuda_pool_vmm(ggml_backend_cuda_context & ctx, int device) :
+        ctx(&ctx),
         device(device),
         physical_device(ggml_cuda_get_physical_device(device)),
         granularity(ggml_cuda_info().devices[device].vmm_granularity) {
@@ -622,16 +623,48 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
 
     ~ggml_cuda_pool_vmm() {
         if (pool_addr != 0) {
-#if defined(GGML_USE_HIP)
-            // Workaround for https://github.com/ROCm/ROCR-Runtime/issues/285
             for (std::pair<CUdeviceptr, size_t> & mapping : mappings) {
                 CU_CHECK(cuMemUnmap(mapping.first, mapping.second));
             }
-#else
-            CU_CHECK(cuMemUnmap(pool_addr, pool_size));
-#endif
+            mappings.clear();
             CU_CHECK(cuMemAddressFree(pool_addr, max_size));
         }
+    }
+
+    void trim() override {
+        static const bool dbg = [] {
+            const char * e = getenv("GGML_CUDA_POOL_TRIM_DEBUG");
+            return e && atoi(e) != 0;
+        }();
+        if (dbg) {
+            GGML_LOG_INFO("%s: pool[%d]: trim called, pool_used=%.2f MiB pool_size=%.2f MiB mappings=%zu\n",
+                __func__, device, pool_used/1024.0/1024.0, pool_size/1024.0/1024.0, mappings.size());
+        }
+        if (pool_addr == 0 || pool_used != 0 || mappings.empty()) {
+            return;
+        }
+        static const size_t trim_min = [] {
+            const char * e = getenv("GGML_CUDA_POOL_TRIM_MIN_MB");
+            return e ? (size_t) atoll(e) << 20 : (512ull << 20);
+        }();
+        if (pool_size < trim_min) {
+            return;
+        }
+        const int64_t now = ggml_time_us();
+        if (now - last_trim_us < 2'000'000) {
+            return;
+        }
+        GGML_LOG_INFO("%s: pool[%d]: released %.2f MiB\n", __func__, device, pool_size/1024.0/1024.0);
+        for (std::pair<CUdeviceptr, size_t> & mapping : mappings) {
+            CU_CHECK(cuMemUnmap(mapping.first, mapping.second));
+        }
+        mappings.clear();
+        pool_size = 0;
+        last_trim_us = now;
+#ifdef USE_CUDA_GRAPH
+        // captured graphs reference the unmapped range; they must be captured again
+        ctx->cuda_graphs.clear();
+#endif
     }
 
     void * alloc(size_t size, size_t * actual_size) override {
@@ -673,9 +706,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             // map at the end of the pool
             CUdeviceptr start_ptr = (CUdeviceptr)((char *)(pool_addr) + pool_size);
             CU_CHECK(cuMemMap(start_ptr, reserve_size, 0, handle, 0));
-#if defined(GGML_USE_HIP)
             mappings.push_back({start_ptr, reserve_size});
-#endif
 
             // the memory allocation handle is no longer needed after mapping
             CU_CHECK(cuMemRelease(handle));
@@ -798,7 +829,7 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(g
     }
 #if defined(GGML_USE_VMM)
     if (ggml_cuda_info().devices[device].vmm) {
-        return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_vmm(device));
+        return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_vmm(ctx, device));
     }
 #endif // defined(GGML_USE_VMM)
     return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_leg(ctx, device));
@@ -8315,10 +8346,22 @@ static void ggml_backend_cuda_set_active_tokens(const int n_active, const int n_
     ggml_cuda_active_tokens_full = n_full;
 }
 
+static void ggml_backend_cuda_trim_pool(ggml_backend_t backend) {
+    auto * ctx = (ggml_backend_cuda_context *) backend->context;
+    for (auto & pool : ctx->pools[ctx->device]) {
+        if (pool) {
+            pool->trim();
+        }
+    }
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_set_active_tokens") == 0) {
         return (void *)ggml_backend_cuda_set_active_tokens;
+    }
+    if (strcmp(name, "ggml_backend_trim_pool") == 0) {
+        return (void *)ggml_backend_cuda_trim_pool;
     }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;

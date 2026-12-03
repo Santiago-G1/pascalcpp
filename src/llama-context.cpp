@@ -953,6 +953,12 @@ void llama_context::sched_reserve() {
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
 }
 
+void llama_context::trim_vram() {
+    for (auto & backend : backends) {
+        ggml_backend_trim_pool(backend.get());
+    }
+}
+
 void llama_context::synchronize() {
     if (!sched) {
         return;
@@ -4748,6 +4754,10 @@ void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {
 
 bool llama_get_causal_attn(const llama_context * ctx) {
     return ctx->get_causal_attn();
+}
+
+void llama_trim_vram(llama_context * ctx) {
+    ctx->trim_vram();
 }
 
 void llama_synchronize(llama_context * ctx) {

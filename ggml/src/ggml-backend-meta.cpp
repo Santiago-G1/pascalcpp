@@ -2654,3 +2654,22 @@ ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, siz
     const ggml_backend_meta_context * backend_ctx = (const ggml_backend_meta_context *) meta_backend->context;
     return backend_ctx->backend_configs[index].backend;
 }
+// Forward the pool trim to the per-device backends. Reconstructed on 2026-12-03 from the deployed
+// libggml-base.so (objdump of the exported symbol) after the original source was lost; the loop shape
+// (backend_configs, one call per device backend, proc name "ggml_backend_meta_trim_pool") matches the
+// disassembly.
+void ggml_backend_meta_trim_pool(ggml_backend_t backend) {
+    auto * ctx = static_cast<ggml_backend_meta_context *>(backend->context);
+    for (auto & cfg : ctx->backend_configs) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(cfg.backend);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (reg == nullptr) {
+            continue;
+        }
+        auto fn = (void (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_meta_trim_pool");
+        if (fn != nullptr) {
+            fn(cfg.backend);
+        }
+    }
+}
+

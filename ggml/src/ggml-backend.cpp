@@ -3052,6 +3052,23 @@ static ggml_backend_buffer_type_t ggml_backend_cpu_buffer_from_ptr_type(void) {
     return &ggml_backend_cpu_buffer_type;
 }
 
+void ggml_backend_trim_pool(ggml_backend_t backend) {
+    const char * name = ggml_backend_name(backend);
+    if (name != nullptr && strncmp(name, "Meta(", 5) == 0) {
+        ggml_backend_meta_trim_pool(backend);
+        return;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg == nullptr) {
+        return;
+    }
+    auto fn = (void (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_trim_pool");
+    if (fn) {
+        fn(backend);
+    }
+}
+
 ggml_backend_buffer_t ggml_backend_cpu_buffer_from_ptr(void * ptr, size_t size) {
     GGML_ASSERT((uintptr_t)ptr % TENSOR_ALIGNMENT == 0 && "buffer pointer must be aligned");
     return ggml_backend_buffer_init(ggml_backend_cpu_buffer_from_ptr_type(), ggml_backend_cpu_buffer_from_ptr_i, ptr, size);
