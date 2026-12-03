@@ -777,6 +777,12 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
 
     const server_role_type role_type = server_role_detect(params, role);
 
+    // the router never loads a model: keep the CUDA primary context uncreated
+    if (role_type != SERVER_ROLE_ROUTER) {
+        llama_backend_init();
+        llama_numa_init(params.numa);
+    }
+
     // only an instance loads a model; the others must not touch the GPU, so skip the
     // device enumeration for them and the CUDA primary context stays uncreated
     common_params_print_info(params, role_type == SERVER_ROLE_INSTANCE);
@@ -819,9 +825,6 @@ int llama_server(int argc, char ** argv) {
     }
 
     SRV_INF("%s", "initializing ...\n");
-
-    llama_backend_init();
-    llama_numa_init(params.numa);
 
     const int result = server_run(params, argc, argv, role, server_run_opts{});
     common_log_flush(common_log_main());
