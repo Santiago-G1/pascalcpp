@@ -72,7 +72,7 @@ cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=60 \
 cmake --build build -j
 ```
 
-Three things that matter here:
+Four things that matter here:
 
 - **Build for `sm_60` only.** A second architecture silently disables the Pascal-specific paths: `mmvq.cu` gates its tuning on `__CUDA_ARCH_LIST__ == 600`.
 - **Turn NCCL off.** `GGML_CUDA_NCCL` defaults to `ON`, and with two cards there is no collective to offload; if NCCL is found, peer access gets forced on a board that has none.
