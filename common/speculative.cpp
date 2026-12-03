@@ -1598,15 +1598,32 @@ static const float spec_iso_q_think [24] = { 0.000f, 0.251f, 0.330f, 0.376f, 0.3
 static const float spec_iso_p1_think[24] = { 0.124f, 0.124f, 0.124f, 0.124f, 0.240f, 0.274f, 0.290f, 0.348f, 0.377f, 0.377f, 0.407f, 0.438f,
                                              0.461f, 0.461f, 0.486f, 0.500f, 0.520f, 0.540f, 0.572f, 0.602f, 0.645f, 0.751f, 0.844f, 0.991f };
 
-// LLAMA_SPEC_NMAX_DEEP_AT: one draft token from this context position on. Measured on 2xP100
-// with sampled drafts: +7-9 % decode at 90k-162k and -1-9 % below 64k. 0 disables it.
-static int32_t spec_deep_nmax(int32_t n_max, llama_pos pos) {
-    static const int32_t deep_at = [] {
-        const char * e = getenv("LLAMA_SPEC_NMAX_DEEP_AT");
-        return e ? atoi(e) : 0;
-    }();
+// Draft length by depth. LLAMA_SPEC_NMAX_DEEP_AT > 0 enables the deep branch and the matching
+// DEEP value caps the length at and beyond that position; NEAR_AT > 0 with NEAR does the same
+// below it. Both are off by default, so n_max is untouched unless the caller sets them.
+// Measured on 2xP100: with the folded GQA-6 tile a 4-row verify costs the same as a 3-row
+// one, so n_max 3 wins +6.2 % at 90k and loses -10 % at 32k.
+static int32_t spec_nmax_env(const char * name, int32_t def) {
+    const char * e = getenv(name);
+    return e ? atoi(e) : def;
+}
 
-    return deep_at > 0 && pos >= deep_at && n_max > 1 ? 1 : n_max;
+static int32_t spec_deep_nmax(int32_t n_max, llama_pos pos) {
+    static const int32_t deep_at = spec_nmax_env("LLAMA_SPEC_NMAX_DEEP_AT", 0);
+    static const int32_t deep_n  = spec_nmax_env("LLAMA_SPEC_NMAX_DEEP",    1);
+    static const int32_t near_at = spec_nmax_env("LLAMA_SPEC_NMAX_NEAR_AT", 0);
+    static const int32_t near_n  = spec_nmax_env("LLAMA_SPEC_NMAX_NEAR",    2);
+
+    if (n_max <= 1) {
+        return n_max;
+    }
+    if (deep_at > 0 && pos >= deep_at) {
+        return std::min(deep_n, n_max);
+    }
+    if (near_at > 0 && pos < near_at) {
+        return std::min(near_n, n_max);
+    }
+    return n_max;
 }
 
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {

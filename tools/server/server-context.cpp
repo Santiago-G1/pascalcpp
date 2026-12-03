@@ -847,7 +847,7 @@ struct server_slot {
             SLT_INF(*this,
                     "draft acceptance = %0.5f (%5d accepted / %5d generated), mean len = %5.2f\n",
                     draft_ratio, n_draft_accepted, n_draft_total, mean_acc_len);
-            SLT_TRC(*this,
+            SLT_INF(*this,
                     "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
         }
 
@@ -4002,9 +4002,23 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                int n_draft_max = slot.get_n_draft_max();
 
-                if (n_draft_max > 0) {
+                // the second draft token is only worth its pass if it is accepted often enough;
+                // adapts the depth heuristic to the actual acceptance of the request
+                if (n_draft_max > 1 && slot.stats.n_draft_verif_steps >= 16 &&
+                        slot.n_accepted_per_pos.size() >= 2) {
+                    const float acc2 = (float) slot.n_accepted_per_pos[1] / (float) slot.stats.n_draft_verif_steps;
+                    if (acc2 < 0.30f) {
+                        n_draft_max = 1;
+                    }
+                }
+
+                // a draft that has not matched anything after a handful of tokens is pure cost
+                const bool draft_dead = slot.stats.n_draft_tokens >= 8 &&
+                                        slot.stats.n_draft_accepted * 8 < slot.stats.n_draft_tokens;
+
+                if (n_draft_max > 0 && !draft_dead) {
                     GGML_ASSERT(slot.can_speculate());
 
                     // stale candidates: a replay never reads them, a new draft refills them
