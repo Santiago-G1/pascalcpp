@@ -30,7 +30,7 @@ git diff --stat 9cc8c24 b71375e
 
 The code is the production tree except for these, all deliberate:
 
-- `OPTLOG.md` (the machine's attempt log) and `p100-handoff/` (its handoff bundle) are not published: local paths, internal host names, model file names.
+- `OPTLOG.md` (the machine's attempt log), `p100-handoff/` (its handoff bundle) and `HANDOFF.md` (the fork author's working notes: a branch that does not exist here, a gate that cannot run) are not published: local paths, internal host names, model file names, and a TODO list that is not this repository's.
 - Four strings in `p100-docs/DUAL-GPU-2XP100.md` and one in `common/speculative.cpp` are redacted for the same reason.
 - One comment in `common/speculative.cpp` describes the draft-depth defaults wrongly in production (`0/1` means "off", not "one token deep"); here it says what the code does.
 - The build fix in `scripts/ui-assets.cmake` is not in production: without it a clean build directory cannot compile `llama-server` when a partial asset tree is present, and embedding that tree would ship a broken page.
