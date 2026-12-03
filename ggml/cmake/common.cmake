@@ -124,5 +124,15 @@ function(ggml_cuda_fattn_vec_instances DIR OUT_SRCS)
         list(APPEND SRCS "${SRC}")
     endforeach()
 
+    # q8_0_128 KV cache experiments: always compiled, not part of the GGML_CUDA_FA_QUANTS matrix
+    list(APPEND SRCS
+        "${DIR}/template-instances/fattn-vec-instance-q8_0_128-q8_0_128.cu"
+        "${DIR}/template-instances/fattn-vec-instance-q8_0_128-f16.cu"
+        "${DIR}/template-instances/fattn-vec-instance-f16-q8_0_128.cu"
+        "${DIR}/template-instances/fattn-vec-instance-q6_0_128-q6_0_128.cu"
+        "${DIR}/template-instances/fattn-vec-instance-q6_0_128-f16.cu"
+        "${DIR}/template-instances/fattn-vec-instance-f16-q6_0_128.cu"
+        "${DIR}/template-instances/fattn-vec-instance-q8_0-q6_0_128.cu")
+
     set(${OUT_SRCS} ${SRCS} PARENT_SCOPE)
 endfunction()

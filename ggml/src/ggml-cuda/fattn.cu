@@ -512,6 +512,57 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASES_ALL_D(BF16, Q5_1)
     FATTN_VEC_CASES_ALL_D(F8_E4M3, Q5_1)
 
+    // q8_0_128 / q6_0_128 KV cache: 128-value blocks, vector kernel for D = 128 and 256 only
+    if (type_K == GGML_TYPE_Q8_0_128 || type_V == GGML_TYPE_Q8_0_128 ||
+        type_K == GGML_TYPE_Q6_0_128 || type_V == GGML_TYPE_Q6_0_128) {
+        if (head_size == 128) {
+            if (type_K == GGML_TYPE_Q8_0_128 && type_V == GGML_TYPE_Q8_0_128) {
+                return ggml_cuda_flash_attn_ext_vec_case<128, GGML_TYPE_Q8_0_128, GGML_TYPE_Q8_0_128>;
+            }
+            if (type_K == GGML_TYPE_Q8_0_128 && type_V == GGML_TYPE_F16) {
+                return ggml_cuda_flash_attn_ext_vec_case<128, GGML_TYPE_Q8_0_128, GGML_TYPE_F16>;
+            }
+            if (type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_Q8_0_128) {
+                return ggml_cuda_flash_attn_ext_vec_case<128, GGML_TYPE_F16, GGML_TYPE_Q8_0_128>;
+            }
+            if (type_K == GGML_TYPE_Q6_0_128 && type_V == GGML_TYPE_Q6_0_128) {
+                return ggml_cuda_flash_attn_ext_vec_case<128, GGML_TYPE_Q6_0_128, GGML_TYPE_Q6_0_128>;
+            }
+            if (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q6_0_128) {
+                return ggml_cuda_flash_attn_ext_vec_case<128, GGML_TYPE_Q8_0, GGML_TYPE_Q6_0_128>;
+            }
+            if (type_K == GGML_TYPE_Q6_0_128 && type_V == GGML_TYPE_F16) {
+                return ggml_cuda_flash_attn_ext_vec_case<128, GGML_TYPE_Q6_0_128, GGML_TYPE_F16>;
+            }
+            if (type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_Q6_0_128) {
+                return ggml_cuda_flash_attn_ext_vec_case<128, GGML_TYPE_F16, GGML_TYPE_Q6_0_128>;
+            }
+        }
+        if (head_size == 256) {
+            if (type_K == GGML_TYPE_Q8_0_128 && type_V == GGML_TYPE_Q8_0_128) {
+                return ggml_cuda_flash_attn_ext_vec_case<256, GGML_TYPE_Q8_0_128, GGML_TYPE_Q8_0_128>;
+            }
+            if (type_K == GGML_TYPE_Q8_0_128 && type_V == GGML_TYPE_F16) {
+                return ggml_cuda_flash_attn_ext_vec_case<256, GGML_TYPE_Q8_0_128, GGML_TYPE_F16>;
+            }
+            if (type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_Q8_0_128) {
+                return ggml_cuda_flash_attn_ext_vec_case<256, GGML_TYPE_F16, GGML_TYPE_Q8_0_128>;
+            }
+            if (type_K == GGML_TYPE_Q6_0_128 && type_V == GGML_TYPE_Q6_0_128) {
+                return ggml_cuda_flash_attn_ext_vec_case<256, GGML_TYPE_Q6_0_128, GGML_TYPE_Q6_0_128>;
+            }
+            if (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q6_0_128) {
+                return ggml_cuda_flash_attn_ext_vec_case<256, GGML_TYPE_Q8_0, GGML_TYPE_Q6_0_128>;
+            }
+            if (type_K == GGML_TYPE_Q6_0_128 && type_V == GGML_TYPE_F16) {
+                return ggml_cuda_flash_attn_ext_vec_case<256, GGML_TYPE_Q6_0_128, GGML_TYPE_F16>;
+            }
+            if (type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_Q6_0_128) {
+                return ggml_cuda_flash_attn_ext_vec_case<256, GGML_TYPE_F16, GGML_TYPE_Q6_0_128>;
+            }
+        }
+    }
+
     FATTN_VEC_CASES_ALL_D(F16,  Q8_0)
     FATTN_VEC_CASES_ALL_D(Q4_0, Q8_0)
     FATTN_VEC_CASES_ALL_D(Q4_1, Q8_0)
@@ -581,6 +632,8 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q8_0_128:
+        case GGML_TYPE_Q6_0_128:
         case GGML_TYPE_F8_E4M3:
             return true;
         default:

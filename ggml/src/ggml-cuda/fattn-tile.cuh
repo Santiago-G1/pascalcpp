@@ -624,6 +624,117 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile_q4_0(
     ggml_cuda_unroll<5>{}(load);
 }
 
+
+// q6_0_128: one fp16 scale per 128 values, 6 bits per value (4 values per 3 bytes).
+template<int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check>
+static __device__ __forceinline__ void flash_attn_tile_load_tile_q6_0_128(
+        const char * const __restrict__ KV, half2 * const __restrict__ tile_KV,
+        const int stride_KV, const int i_sup, const int k_dim_0) {
+    constexpr int VPS   = 8;                 // values produced per slot
+    constexpr int NSLOT = J / VPS;           // slots per row
+    constexpr int nthr  = nwarps*warp_size;
+
+    static_assert(J % VPS == 0, "bad J");
+
+    const int tid = threadIdx.y*warp_size + threadIdx.x;
+
+#pragma unroll
+    for (int w0 = 0; w0 < I*NSLOT; w0 += nthr) {
+        const int w = w0 + tid;
+        if (w0 + nthr <= I*NSLOT || w < I*NSLOT) {
+            const int i = w / NSLOT;
+            const int s = w % NSLOT;
+            const int a_lo = k_dim_0 + s*VPS;
+
+            __align__(16) half2 v[VPS/2];
+
+            if (!oob_check || i < i_sup) {
+                const block_q6_0_128 * blk = (const block_q6_0_128 *) (KV + i*stride_KV) + a_lo/QK6_0_128;
+                const float d = __half2float(blk->d);
+                const int iqs = a_lo % QK6_0_128;
+                // 8 values = 48 bits = 3 aligned uint16; contiguous little-endian, 32-bit words only
+                const uint16_t * q16 = (const uint16_t *) (blk->qs + 3*(iqs/4));
+                const uint32_t w0 = (uint32_t) q16[0] | ((uint32_t) q16[1] << 16); // values 0..4 + 2 bits
+                const uint32_t w1 = (uint32_t) q16[2];                             // values 5..7
+                const int u0 = (int) ( w0        & 0x3F) - 32;
+                const int u1 = (int) ((w0 >>  6) & 0x3F) - 32;
+                const int u2 = (int) ((w0 >> 12) & 0x3F) - 32;
+                const int u3 = (int) ((w0 >> 18) & 0x3F) - 32;
+                const int u4 = (int) ((w0 >> 24) & 0x3F) - 32;
+                const int u5 = (int) (((w0 >> 30) | (w1 << 2)) & 0x3F) - 32;
+                const int u6 = (int) ((w1 >>  4) & 0x3F) - 32;
+                const int u7 = (int) ((w1 >> 10) & 0x3F) - 32;
+                v[0] = __floats2half2_rn(d*u0, d*u1);
+                v[1] = __floats2half2_rn(d*u2, d*u3);
+                v[2] = __floats2half2_rn(d*u4, d*u5);
+                v[3] = __floats2half2_rn(d*u6, d*u7);
+            } else {
+#pragma unroll
+                for (int l = 0; l < VPS/2; ++l) {
+                    v[l] = make_half2(0.0f, 0.0f);
+                }
+            }
+
+#pragma unroll
+            for (int l = 0; l < VPS/2; ++l) {
+                tile_KV[i*(J/2 + J_padding) + (a_lo - k_dim_0)/2 + l] = v[l];
+            }
+        }
+    }
+}
+
+template<int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check>
+static __device__ __forceinline__ void flash_attn_tile_load_tile_q6_0_128(
+        const char * const __restrict__ KV, float * const __restrict__ tile_KV,
+        const int stride_KV, const int i_sup, const int k_dim_0) {
+    constexpr int VPS   = 8;
+    constexpr int NSLOT = J / VPS;
+    constexpr int nthr  = nwarps*warp_size;
+
+    static_assert(J % VPS == 0, "bad J");
+
+    const int tid = threadIdx.y*warp_size + threadIdx.x;
+
+#pragma unroll
+    for (int w0 = 0; w0 < I*NSLOT; w0 += nthr) {
+        const int w = w0 + tid;
+        if (w0 + nthr <= I*NSLOT || w < I*NSLOT) {
+            const int i = w / NSLOT;
+            const int s = w % NSLOT;
+            const int a_lo = k_dim_0 + s*VPS;
+
+            __align__(16) float v[VPS];
+
+            if (!oob_check || i < i_sup) {
+                const block_q6_0_128 * blk = (const block_q6_0_128 *) (KV + i*stride_KV) + a_lo/QK6_0_128;
+                const float d = __half2float(blk->d);
+                const int iqs = a_lo % QK6_0_128;
+                const uint16_t * q16 = (const uint16_t *) (blk->qs + 3*(iqs/4));
+                const uint32_t w0 = (uint32_t) q16[0] | ((uint32_t) q16[1] << 16);
+                const uint32_t w1 = (uint32_t) q16[2];
+                v[0] = d*((int) ( w0        & 0x3F) - 32);
+                v[1] = d*((int) ((w0 >>  6) & 0x3F) - 32);
+                v[2] = d*((int) ((w0 >> 12) & 0x3F) - 32);
+                v[3] = d*((int) ((w0 >> 18) & 0x3F) - 32);
+                v[4] = d*((int) ((w0 >> 24) & 0x3F) - 32);
+                v[5] = d*((int) (((w0 >> 30) | (w1 << 2)) & 0x3F) - 32);
+                v[6] = d*((int) ((w1 >>  4) & 0x3F) - 32);
+                v[7] = d*((int) ((w1 >> 10) & 0x3F) - 32);
+            } else {
+#pragma unroll
+                for (int l = 0; l < VPS; ++l) {
+                    v[l] = 0.0f;
+                }
+            }
+
+#pragma unroll
+            for (int l = 0; l < VPS; ++l) {
+                tile_KV[i*(J + J_padding) + (a_lo - k_dim_0) + l] = v[l];
+            }
+        }
+    }
+}
+
 // Same, for q8_0 K. One byte is one value, so a slot emits 2*cpy_ne values out of the same
 // 2*cpy_ne bytes a q4_0 slot splits into low and high nibbles.
 //
@@ -631,21 +742,25 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile_q4_0(
 // k_dim_0 + (s/SPB)*QK8_0 + m, which requires k_dim_0 (always a multiple of J) to be a multiple
 // of QK8_0. nbatch_K is 64 or 128 where this kernel is instantiated (DKQ == DV == 256), both
 // multiples of QK8_0, so the assert only fires if the gate is widened beyond that.
-template<int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check>
+template<int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check, ggml_type type = GGML_TYPE_Q8_0>
 static __device__ __forceinline__ void flash_attn_tile_load_tile_q8_0(
         const char * const __restrict__ KV, half2 * const __restrict__ tile_KV,
         const int stride_KV, const int i_sup, const int k_dim_0) {
     constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
     constexpr int cpy_ne = cpy_nb / 4;
 
+    constexpr bool is128 = type == GGML_TYPE_Q8_0_128;
+    constexpr int  qk    = is128 ? QK8_0_128 : QK8_0;
+    using block_t = typename std::conditional<is128, block_q8_0_128, block_q8_0>::type;
+
     constexpr int VPS   = 2*cpy_ne;         // values produced per slot
     constexpr int NSLOT = J / VPS;          // slots per row
-    constexpr int SPB   = QK8_0 / VPS;      // slots per q8_0 block
+    constexpr int SPB   = qk / VPS;         // slots per block
     constexpr int nthr  = nwarps*warp_size;
 
     static_assert(J % VPS == 0, "bad J");
-    static_assert(QK8_0 % VPS == 0, "bad cpy_ne");
-    static_assert(J % QK8_0 == 0, "q8_0 tile must start on a block boundary; see comment above");
+    static_assert(qk % VPS == 0, "bad cpy_ne");
+    static_assert(J % qk == 0 || qk % J == 0, "tile must be aligned to the block or vice versa");
 
     const int tid = threadIdx.y*warp_size + threadIdx.x;
 
@@ -656,12 +771,12 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile_q8_0(
             const int i     = w / NSLOT;
             const int s     = w % NSLOT;
             const int m     = (s % SPB) * (2*cpy_ne);   // byte offset inside qs
-            const int a_lo  = k_dim_0 + (s / SPB)*QK8_0 + m;
+            const int a_lo  = k_dim_0 + (s / SPB)*qk + m;
 
             __align__(16) half2 v[cpy_ne];
 
             if (!oob_check || i < i_sup) {
-                const block_q8_0 * blk = (const block_q8_0 *) (KV + i*stride_KV) + a_lo/QK8_0;
+                const block_t * blk = (const block_t *) (KV + i*stride_KV) + a_lo/qk;
                 const half2 dh = __half2half2(blk->d);
 
                 // qs sits at offset 2 in a 34-byte block and m is even, so it is 2-byte aligned
@@ -698,10 +813,13 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile_q8_0(
 
 // Same, for the fp32 accumulator tile. One byte per value leaves no nibble pair to fetch, so a
 // copy covers the head dims 2*j .. 2*j + cpy_ne - 1 out of consecutive bytes.
-template<int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check>
+template<int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check, ggml_type type = GGML_TYPE_Q8_0>
 static __device__ __forceinline__ void flash_attn_tile_load_tile_q8_0(
         const char * const __restrict__ KV, float * const __restrict__ tile_KV,
         const int stride_KV, const int i_sup, const int k_dim_0) {
+    constexpr bool is128 = type == GGML_TYPE_Q8_0_128;
+    constexpr int  qk    = is128 ? QK8_0_128 : QK8_0;
+    using block_t = typename std::conditional<is128, block_q8_0_128, block_q8_0>::type;
     constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
     constexpr int cpy_ne = cpy_nb / 4;
 
@@ -732,9 +850,9 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile_q8_0(
                     __align__(16) float2 tmp_f2[cpy_ne/2];
                     if (!oob_check || i < i_sup) {
                         const int a   = k_dim_0 + 2*j; // absolute head dim
-                        const int iqs = a % QK8_0;
+                        const int iqs = a % qk;
 
-                        const block_q8_0 * blk = (const block_q8_0 *) (KV + i*stride_KV) + a/QK8_0;
+                        const block_t * blk = (const block_t *) (KV + i*stride_KV) + a/qk;
                         const float d = __half2float(blk->d);
                         const int8_t * qs = blk->qs + iqs;
 #pragma unroll
@@ -839,6 +957,14 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
              stride_K2*int(sizeof(half2)), k_VKQ_sup, k_KQ_0);
     } else if constexpr (type_K == GGML_TYPE_Q8_0) {
         flash_attn_tile_load_tile_q8_0<warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, oob_check>
+            ((const char *) (K_h2 + int64_t(k_VKQ_0)*stride_K2), KV_tmp,
+             stride_K2*int(sizeof(half2)), k_VKQ_sup, k_KQ_0);
+    } else if constexpr (type_K == GGML_TYPE_Q8_0_128) {
+        flash_attn_tile_load_tile_q8_0<warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, oob_check, GGML_TYPE_Q8_0_128>
+            ((const char *) (K_h2 + int64_t(k_VKQ_0)*stride_K2), KV_tmp,
+             stride_K2*int(sizeof(half2)), k_VKQ_sup, k_KQ_0);
+    } else if constexpr (type_K == GGML_TYPE_Q6_0_128) {
+        flash_attn_tile_load_tile_q6_0_128<warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, oob_check>
             ((const char *) (K_h2 + int64_t(k_VKQ_0)*stride_K2), KV_tmp,
              stride_K2*int(sizeof(half2)), k_VKQ_sup, k_KQ_0);
     } else {
@@ -1087,6 +1213,14 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
                  stride_V2*int(sizeof(half2)), k_VKQ_sup - k0, 0);
         } else if constexpr (type_V == GGML_TYPE_Q8_0) {
             flash_attn_tile_load_tile_q8_0<warp_size, nwarps, nbatch_V, DV, 0, oob_check>
+                ((const char *) (V_h2 + int64_t(k_VKQ_0 + k0)*stride_V2), KV_tmp,
+                 stride_V2*int(sizeof(half2)), k_VKQ_sup - k0, 0);
+        } else if constexpr (type_V == GGML_TYPE_Q8_0_128) {
+            flash_attn_tile_load_tile_q8_0<warp_size, nwarps, nbatch_V, DV, 0, oob_check, GGML_TYPE_Q8_0_128>
+                ((const char *) (V_h2 + int64_t(k_VKQ_0 + k0)*stride_V2), KV_tmp,
+                 stride_V2*int(sizeof(half2)), k_VKQ_sup - k0, 0);
+        } else if constexpr (type_V == GGML_TYPE_Q6_0_128) {
+            flash_attn_tile_load_tile_q6_0_128<warp_size, nwarps, nbatch_V, DV, 0, oob_check>
                 ((const char *) (V_h2 + int64_t(k_VKQ_0 + k0)*stride_V2), KV_tmp,
                  stride_V2*int(sizeof(half2)), k_VKQ_sup - k0, 0);
         } else {
@@ -1568,9 +1702,14 @@ static ggml_type ggml_cuda_fattn_tile_direct_type(const ggml_tensor * dst) {
         return GGML_TYPE_F16;
     }
 
-    if (K->type != V->type ||
+    // mixed KV: K q8_0 + V q6_0_128 (6-bit V only). Marked with V's type; the launch arm
+    // distinguishes it by K->type.
+    const bool kv_mix_q8_q6 = K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q6_0_128 && q8_0_enabled;
+    if (!kv_mix_q8_q6 && (K->type != V->type ||
             (K->type == GGML_TYPE_Q4_0 ? !q4_0_enabled :
-             K->type == GGML_TYPE_Q8_0 ? !q8_0_enabled : true)) {
+             K->type == GGML_TYPE_Q8_0 ? !q8_0_enabled :
+             K->type == GGML_TYPE_Q8_0_128 ? false :
+             K->type == GGML_TYPE_Q6_0_128 ? false : true))) {
         return GGML_TYPE_F16;
     }
     // Only these two shapes have a kernel instantiated with the cache type: D == 256 with GQA 6,
@@ -1600,7 +1739,8 @@ static ggml_type ggml_cuda_fattn_tile_direct_type(const ggml_tensor * dst) {
     if (gqa_ratio % 8 == 0 || gqa_ratio % 6 != 0 || Q->ne[2] % 6 != 0) {
         return GGML_TYPE_F16;
     }
-    return K->type;
+    // the mix is marked with V's type; the launch arm tells it apart by K->type
+    return kv_mix_q8_q6 ? GGML_TYPE_Q6_0_128 : K->type;
 }
 
 static bool ggml_cuda_fattn_tile_direct(const ggml_tensor * dst) {
@@ -1644,6 +1784,21 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
             } else if (kv_direct == GGML_TYPE_Q8_0) {                                                  \
                 fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2,   \
                     use_logit_softcap, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>;                                \
+                launch_fattn<DV, cols_per_block/ncols2, ncols2>                                        \
+                    (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, false, false, false, false, warp_size); \
+            } else if (kv_direct == GGML_TYPE_Q8_0_128) {                                              \
+                fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2,   \
+                    use_logit_softcap, GGML_TYPE_Q8_0_128, GGML_TYPE_Q8_0_128>;                        \
+                launch_fattn<DV, cols_per_block/ncols2, ncols2>                                        \
+                    (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, false, false, false, false, warp_size); \
+            } else if (kv_direct == GGML_TYPE_Q6_0_128 && K->type == GGML_TYPE_Q8_0) {                 \
+                fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2,   \
+                    use_logit_softcap, GGML_TYPE_Q8_0, GGML_TYPE_Q6_0_128>;                            \
+                launch_fattn<DV, cols_per_block/ncols2, ncols2>                                        \
+                    (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, false, false, false, false, warp_size); \
+            } else if (kv_direct == GGML_TYPE_Q6_0_128) {                                              \
+                fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2,   \
+                    use_logit_softcap, GGML_TYPE_Q6_0_128, GGML_TYPE_Q6_0_128>;                        \
                 launch_fattn<DV, cols_per_block/ncols2, ncols2>                                        \
                     (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, false, false, false, false, warp_size); \
             } else {                                                                                   \
