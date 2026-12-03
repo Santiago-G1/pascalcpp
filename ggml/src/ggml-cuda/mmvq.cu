@@ -55,6 +55,11 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) 
 #else
         case GGML_TYPE_Q4_1:    return vec_dot_q4_1_q8_1;
 #endif
+#if defined(__CUDA_ARCH_LIST__) && __CUDA_ARCH_LIST__ == 600
+        case GGML_TYPE_Q4_1_SOA: return vec_dot_q4_1_q8_1_p100;
+#else
+        case GGML_TYPE_Q4_1_SOA: return vec_dot_q4_1_q8_1;
+#endif
         // P100: one lane per block (vdr = qi), aligned loads + funnel shift (vecdotq-p100.cuh)
 #if defined(__CUDA_ARCH_LIST__) && __CUDA_ARCH_LIST__ == 600
         case GGML_TYPE_Q5_0:    return vec_dot_q5_0_q8_1_p100;
@@ -131,6 +136,11 @@ static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
 #else
         case GGML_TYPE_Q4_1:    return VDR_Q4_1_Q8_1_MMVQ;
 #endif
+#if defined(__CUDA_ARCH_LIST__) && __CUDA_ARCH_LIST__ == 600
+        case GGML_TYPE_Q4_1_SOA: return VDR_Q4_1_Q8_1_MMVQ_P100;
+#else
+        case GGML_TYPE_Q4_1_SOA: return VDR_Q4_1_Q8_1_MMVQ;
+#endif
         // P100: one lane per block (vdr = qi), aligned loads + funnel shift (vecdotq-p100.cuh)
 #if defined(__CUDA_ARCH_LIST__) && __CUDA_ARCH_LIST__ == 600
         case GGML_TYPE_Q5_0:    return VDR_Q5_0_Q8_1_MMVQ_P100;
@@ -195,6 +205,7 @@ static constexpr __host__ __device__ int get_block_byte_size(ggml_type type) {
         case GGML_TYPE_Q2_0:    return sizeof(block_q2_0);
         case GGML_TYPE_Q4_0:    return sizeof(block_q4_0);
         case GGML_TYPE_Q4_1:    return sizeof(block_q4_1);
+        case GGML_TYPE_Q4_1_SOA: return sizeof(block_q4_1); // the staged block is the interleaved 20 B
         case GGML_TYPE_Q5_0:    return sizeof(block_q5_0);
         case GGML_TYPE_Q5_1:    return sizeof(block_q5_1);
         case GGML_TYPE_Q8_0:    return sizeof(block_q8_0);
@@ -245,7 +256,8 @@ static constexpr __host__ __device__ int get_block_byte_size(ggml_type type) {
 // small_m: few output rows (e.g. 512), where the grid has too few warps to hide latency.
 static constexpr __host__ __device__ bool p100_leg_type(ggml_type type) {
     return type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1 ||
-           type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS;
+           type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS ||
+           type == GGML_TYPE_Q4_1_SOA;
 }
 #define P100_LEG_SMALL_M 2048
 static constexpr __host__ __device__ int p100_leg_nwarps1(ggml_type type, bool small_m) {
@@ -1102,6 +1114,30 @@ static __global__ void mul_mat_vec_q(
             // previous iteration's readers must finish before we overwrite the stage
             if constexpr (stage_y_block) { __syncthreads(); } else { __syncwarp(); }
     #pragma unroll
+            if constexpr (type == GGML_TYPE_Q4_1_SOA) {
+                // per-device SoA: the qs plane of the segment is followed by its dm plane.
+                // Stage each block back into the interleaved 20 B form the production vec_dot
+                // expects; the dot is then bit-identical.
+                const size_t plane_off = (size_t) ncols_x * nrows_x / qk * 16;
+                const uint32_t * dm_plane = (const uint32_t *) ((const char *) vx + plane_off);
+                for (int i = 0; i < rows_per_warp; ++i) {
+                    const int      arow     = irows[i];
+                    const size_t   row_blk  = (size_t) (kbx_offset + (arow - warp_row0)*stride_row_x);
+                    const uint4  * qs_row   = (const uint4 *) ((const char *) vx + row_blk*16);
+                    char         * dst      = (char *) x_stage[threadIdx.y][i];
+                    for (int bb = ylane; bb < blocks_per_warp; bb += warp_size) {
+                        const int blk = kbw + bb;
+                        if (blk < (int) blocks_per_row_x) {
+                            const uint4 q = qs_row[blk];
+                            uint32_t *  o = (uint32_t *) (dst + bb*20);
+                            o[0] = dm_plane[row_blk + blk];
+                            o[1] = q.x; o[2] = q.y; o[3] = q.z; o[4] = q.w;
+                        }
+                    }
+                    mis[i] = 0;
+                }
+                xcur[0] = xcur[0]; // keep the variable alive for the else branch
+            } else {
             for (int i = 0; i < rows_per_warp; ++i) {
                 const char *   gsrc   = xcur[i];
                 xcur[i] += kb_stride*blck_size;
@@ -1120,6 +1156,7 @@ static __global__ void mul_mat_vec_q(
                         dstage[r*warp_size] = __ldg(g + r*warp_size);
                     }
                 }
+            }
             }
 
             int ymis[y_slots] = { 0 }; // byte offset of each staged run inside its copy
@@ -1229,12 +1266,28 @@ static __global__ void mul_mat_vec_q(
                 // original two-row geometry got away with but eight rows would not.
                 const int      arow   = min(warp_row0 + i, int(nrows_x) - 1);
                 const int      irow   = arow - warp_row0;
+                irows[i] = arow;
+                if constexpr (type == GGML_TYPE_Q4_1_SOA) {
+                    // per-device SoA: qs plane of the segment, then its dm plane
+                    const size_t   plane_off = (size_t) ncols_x * nrows_x / qk * 16;
+                    const uint32_t * dm_plane = (const uint32_t *) ((const char *) vx + plane_off);
+                    const size_t   row_blk   = (size_t) (kbx_offset + irow*stride_row_x);
+                    const uint4  * qs_row    = (const uint4 *) ((const char *) vx + row_blk*16);
+                    char         * dst       = (char *) x_stage[threadIdx.y][i];
+                    for (int bb = threadIdx.x; bb < nblk; bb += warp_size) {
+                        const int blk = kbw + bb;
+                        const uint4 q = qs_row[blk];
+                        uint32_t *  o = (uint32_t *) (dst + bb*20);
+                        o[0] = dm_plane[row_blk + blk];
+                        o[1] = q.x; o[2] = q.y; o[3] = q.z; o[4] = q.w;
+                    }
+                    mis[i] = 0;
+                } else {
                 const char *   gsrc   = (const char *) vx + size_t(kbx_offset + irow*stride_row_x + kbw)*blck_size;
                 const int      m      = (int) ((uintptr_t) gsrc & 15);
                 const uint4 *  gsrc16 = (const uint4 *) ((uintptr_t) gsrc - m);
                 const int      nu4    = (m + nblk*blck_size + 15) / 16;
                 mis[i]   = m;
-                irows[i] = arow;
                 // Compile-time trip count and an explicit __ldg: with a runtime loop bound ptxas
                 // emits predicated *generic* loads (LD.E) for the staging reads instead of LDG,
                 // which throws away the whole point of staging.
@@ -1244,6 +1297,7 @@ static __global__ void mul_mat_vec_q(
                     if (k < nu4) {
                         x_stage[threadIdx.y][i][k] = __ldg(gsrc16 + k);
                     }
+                }
                 }
             }
 
@@ -1891,6 +1945,12 @@ static void mul_mat_vec_q_switch_type(
             break;
         case GGML_TYPE_Q4_1:
             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q4_1>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_Q4_1_SOA:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q4_1_SOA>
                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
                  nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
