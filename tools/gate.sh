@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # Run the correctness + metric gates with the RIGHT inputs.
 #
-# Why this exists: the 2.6209 +/- 0.0199 perplexity band belongs to one corpus,
-# p100-handoff/ppl-orig.txt. ./ppl.txt is a different file and reads 2.7566 on
-# ANY build, stock included, and two sessions reverted good work after gating
-# on it by hand. Keeping the corpus next to the number, in a script, stops that.
+# Why this exists: the perplexity band belongs to one corpus, tools/ppl-orig.txt.
+# ./ppl.txt is a different file and reads 2.7566 on ANY build, stock included,
+# and two sessions reverted good work after gating on it by hand. Keeping the
+# corpus next to the number, in a script, stops that.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
 MODEL=${MODEL:-/models/Qwen3.8-27B-Q6_K.gguf}
 # the repo keeps the corpus in p100-handoff/; the release bundle ships it beside this script
-if   [ -f p100-handoff/ppl-orig.txt ];           then CORPUS=p100-handoff/ppl-orig.txt
+if   [ -f tools/ppl-orig.txt ];              then CORPUS=tools/ppl-orig.txt
+elif [ -f p100-handoff/ppl-orig.txt ];       then CORPUS=p100-handoff/ppl-orig.txt
 else CORPUS=tools/perplexity-gate-corpus.txt; fi
 # repo layout uses build-opt/bin; the release package ships binaries in build/
 if   [ -x ./build-opt/bin/llama-perplexity ]; then BIN=./build-opt/bin

@@ -17,7 +17,7 @@ Most of the negative results in [RESULTS.md](RESULTS.md) were caught by this pro
 
 ## Quality gates
 
-- **Perplexity** on a pinned corpus (30 chunks, 420,098 bytes, `-c 4096 -fa on -sm tensor -ctk q8_0 -ctv q8_0 -ub 1024`). Reference on the 27B hybrid: **2.6485 ± 0.02077**.
+- **Perplexity** on a pinned corpus, `tools/ppl-orig.txt` (30 chunks, 420,098 bytes, `-c 4096 -fa on -sm tensor -ctk q8_0 -ctv q8_0 -ub 1024`). The corpus ships in this repository so the band is reproducible; it is a concatenation of llama.cpp's own documentation, not a private dataset. Reference on the 27B hybrid: **2.6485 ± 0.02077**.
 - **Canary hash**: a greedy request whose exact output is hashed. Cheap and fast, but note two traps found the hard way:
   - it depends on the **slot history**, so a canary is only comparable if the server was restarted and the slot is clean;
   - a leftover environment drop-in can move it, and then every later conclusion is wrong. Check the service's environment before interpreting a changed hash.
