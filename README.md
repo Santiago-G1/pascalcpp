@@ -27,11 +27,11 @@ Two Tesla P100-PCIE-16GB (GP100, sm_60), CUDA 12.8. Every number on this page wa
 | Constraint | Consequence |
 |---|---|
 | **No P2P between the cards.** Tensor split exchanges every layer through the host | The AllReduce is 64 exchanges × ~29 µs = **1.86 ms/token**, against a floor of ~1.7 ms. Nine attempts on its own knobs measured flat |
-| **GPU0 is on PCIe Gen3 x16, GPU1 on the PCH's Gen2 x4**: 9.96 vs **1.50 GB/s** pinned host-to-device | The recurrent state is split 1:1, so half of every save crosses the x4 link: **139 ms to save + 86 ms to restore** per turn |
+| **GPU0 is on PCIe Gen3 x16, GPU1 on the PCH's Gen2 x4**: 9.96 vs **1.50 GB/s** pinned copies (75 copies with a sync each) | The recurrent state is split 1:1, so half of every save crosses the x4 link: **139 ms to save + 86 ms to restore** per turn |
 | **The board has no free PCIe slot.** GPU1 cannot be moved to an x16 slot, now or later | The x4 link is a permanent floor, not a configuration mistake. "Put the card in the other slot" is not available |
-| **16 GiB per card, and the context is a requirement, not a tuning** | 262144 tokens at q8_0 KV = 8.7 GiB, on top of 16.6 GB of weights: 13.6 / 14.4 GiB used, and the KV must stay `q8_0` or `f16` |
+| **16 GiB per card, and the context is a requirement, not a tuning** | 262144 tokens at q8_0 KV = 8.7 GiB on top of 16.6 GB of weights: 13.6 / 14.4 GiB used at rest, 13.9 / 14.6 after the first long prompt. The KV must stay `q8_0` or `f16` |
 | **One user, one slot** | No batching under load, no multi-tenant numbers. Throughput here is latency, not aggregate |
-| Achievable bandwidth is ~605 GB/s per card, not the 732 on the sheet, and the cards sit at their 175 W cap (~1290 MHz) | Decode runs at 87-93 % of its measured floor. There is no bandwidth left to win |
+| Achievable bandwidth is ~605 GB/s per card, not the 732 on the sheet; long prefill runs against the power cap (~1290 MHz at 175 W) | Decode runs at 87-93 % of its measured floor. There is no bandwidth left to win |
 
 The measurement rules that follow from this hardware are in [METHOD.md](docs/pascal/METHOD.md), and they matter as much as the numbers: fixed seed, three repetitions, ABBA, temperature recorded, and **any delta below ~2 % is not code**.
 
@@ -67,19 +67,27 @@ The tree at the last code commit is the tree that serves the model, and that is 
 ## Build
 
 ```sh
-cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=60 -DCMAKE_BUILD_TYPE=Release
+cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=60 \
+        -DGGML_CUDA_NCCL=OFF -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ```
 
 Three things that matter here:
 
 - **Build for `sm_60` only.** A second architecture silently disables the Pascal-specific paths: `mmvq.cu` gates its tuning on `__CUDA_ARCH_LIST__ == 600`.
+- **Turn NCCL off.** `GGML_CUDA_NCCL` defaults to `ON`, and with two cards there is no collective to offload; if NCCL is found, peer access gets forced on a board that has none.
 - **Do not assume FP16 is slow on this card.** GP100 runs it at 2:1 over FP32; the 1:64 ratio belongs to GP104/106/107. The fastest prefill kernel here is an HFMA2 fold GEMM, and it only makes sense because of that ratio.
-- The web UI assets come from a bundle published per build number, and that bundle is missing a file (`workbox[hash].js`), so this branch drops it and embeds no page: the server builds and serves its API. `scripts/build-sm60.sh` runs the command above.
+- The web UI assets come from a bundle published per build number, and that bundle is missing a file (`workbox[hash].js`), so this branch drops it and embeds no page: the server builds and serves its API. The CUDA files are compiled with `-use_fast_math` unconditionally: there is no CMake switch for it, and the quality gate (2.6485) was calibrated with it on.
+
+`scripts/build-sm60.sh` runs the command above. Both binaries and libraries land in `bin/`, so the server needs that directory on the library path:
+
+```sh
+export LD_LIBRARY_PATH="$PWD/build/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
 
 ## Run
 
-The flags are upstream's; the fork's work is in the kernels and the backends, so nothing here needs a special switch.
+Almost every flag here is upstream's; the base fork adds `--spec-draft-n-ubatch`, and the work in this branch is in the kernels and the backends, not in the command line.
 
 ```sh
 llama-server \
@@ -95,7 +103,7 @@ llama-server \
   --jinja --temp 1.0 --top-k 20 --top-p 0.95 --min-p 0.0
 ```
 
-`--fit off` is deliberate: this setup loads the whole model or dies, instead of auto-adjusting to fit. The projector is pinned to the second card because that is the one with room.
+`--fit off` is deliberate: this setup loads the whole model or dies, instead of auto-adjusting to fit. The projector is pinned to the second card because that is the one with room. `--n-gpu-layers-draft` only applies to a separate draft model; with the built-in MTP head the draft inherits the target's offload, so it is here to match the served argv rather than because it does anything.
 
 ## Documents
 
