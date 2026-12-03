@@ -1,143 +1,113 @@
-> **This is a fork of llama.cpp tuned for two Tesla P100s (sm_60).** On Qwen3.8-27B, plain decode
-> runs at 1.86x upstream's speed (17.5 -> 32.6 t/s), and ~3x with the model's built-in MTP head
-> (~54 t/s). Prefill runs at ~2x (250 -> 493 t/s at short context). The full 262k window fits with vision
-> loaded, and a question on a full 260k context prefills at ~153 t/s.
-> The math is at least as accurate as stock: KLD against an fp32 run 0.00119, where upstream's
-> fp16 path reads 0.00152. It tracks upstream by merging.
-> See **[p100-docs/](p100-docs/README.md)** for results, changes and how to run it.
-> Upstream's README follows.
+# llama.cpp for two Tesla P100
 
-# llama.cpp
+A fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) with CUDA work for **Pascal (sm_60)**, which upstream leaves on generic paths.
 
-![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+This branch is not a showcase: it is the tree that runs on one machine — two P100s, a 27B hybrid at Q4_1 with a q8_0 KV cache and a 262144-token window, one user — imported commit by commit so the delta can be read and checked. The record of what was measured, and of what failed, is in [docs/pascal/](docs/pascal/README.md).
 
-<div align="center">
+## Results
 
-<b>LLM inference in C/C++</b>
+The deployment below, on the hardware and configuration described in the next section.
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?filter=v*&color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+| | value | how |
+|---|---|---|
+| prefill, `pp2048` | **442.6 t/s** | 4 reps; the measured ceiling is ~469 |
+| prefill at 20k / 90k / 246k | 318-320 / ~273 / 203.2 t/s | production requests; 246k = 257,398 tokens |
+| decode, `tg256` | **31.7-32.1 t/s** | seed 42, greedy, no speculative decoding |
+| decode with MTP, prose at 262k | **36.3 t/s** | 62 % draft acceptance, n-max 2 |
+| perplexity | **2.6485 ± 0.0208** | q4_1 weights, q8_0 KV, 30 chunks; the quality gate |
+| VRAM | 13.6 / 14.4 GiB | weights + KV at 262144 + projector |
+| interactive turn | 355-362 ms | 14 new tokens on a warm prefix; 225 ms of it is state traffic |
 
-[ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+The fork's own guide ([`p100-docs/`](p100-docs/README.md)) reports higher prefill numbers, up to 493 t/s. That is a different configuration — Qwen3.8-27B at Q6_K with a q4_0 KV and a 2048 ubatch, against this one's Q4_1 with q8_0 KV and 1024. Both are correct measurements of two different setups; do not mix them.
 
-</div>
+## The setup, and what it rules out
 
-## Quick start
+Two Tesla P100-PCIE-16GB (GP100, sm_60), CUDA 12.8. Every number on this page was taken there, and the constraints are the reason several obvious optimisations are absent.
 
-A few options to get `llama.cpp` installed on your machine:
+| Constraint | Consequence |
+|---|---|
+| **No P2P between the cards.** Tensor split exchanges every layer through the host | The AllReduce is 64 exchanges × ~29 µs = **1.86 ms/token**, against a floor of ~1.7 ms. Nine attempts on its own knobs measured flat |
+| **GPU0 is on PCIe Gen3 x16, GPU1 on the PCH's Gen2 x4**: 9.96 vs **1.50 GB/s** pinned host-to-device | The recurrent state is split 1:1, so half of every save crosses the x4 link: **139 ms to save + 86 ms to restore** per turn |
+| **The board has no free PCIe slot.** GPU1 cannot be moved to an x16 slot, now or later | The x4 link is a permanent floor, not a configuration mistake. "Put the card in the other slot" is not available |
+| **16 GiB per card, and the context is a requirement, not a tuning** | 262144 tokens at q8_0 KV = 8.7 GiB, on top of 16.6 GB of weights: 13.6 / 14.4 GiB used, and the KV must stay `q8_0` or `f16` |
+| **One user, one slot** | No batching under load, no multi-tenant numbers. Throughput here is latency, not aggregate |
+| Achievable bandwidth is ~605 GB/s per card, not the 732 on the sheet, and the cards sit at their 175 W cap (~1290 MHz) | Decode runs at 87-93 % of its measured floor. There is no bandwidth left to win |
 
-```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
+The measurement rules that follow from this hardware are in [METHOD.md](docs/pascal/METHOD.md), and they matter as much as the numbers: fixed seed, three repetitions, ABBA, temperature recorded, and **any delta below ~2 % is not code**.
 
-# powershell
-irm https://llama.app/install.ps1 | iex
+## What works, and what does not
+
+The 15 commits in this branch are not all wins. Publishing only the wins would make the branch useless to anyone who tries to enable them.
+
+| Change | State |
+|---|---|
+| `vmad` dp4a emulation | works, bit-exact, **+1.4 % decode** |
+| checkpoint dedup (`LLAMA_CKPT_DEDUP`) | works, **−30.5 % on short turns**, neutral on ~14-token messages |
+| VMM pool trim (`LLAMA_TRIM_VRAM`) | works in this configuration, **−420 MiB per card** after a long request. It does not make the device current before `cuMemUnmap`, and the meta-backend forwarding looks up a name nothing registers: both latent, see KNOWN-ISSUES |
+| GDN state read in place | works, −0.83 ms per verify pass, text byte-identical. The index array is 16 KiB per device with a thread-local cursor, so two contexts driving the backend can collide, and the optimisation silently stops applying past 4096 tokens in a graph |
+| router without a CUDA context | works, **−512 MiB** of driver memory |
+| draft length by depth + acceptance guards | the guards are always on; the depth switch is **off** by default and stays off unless you set it |
+| `q4_1_soa` (`LLAMA_Q4_1_SOA`) | **does not work as published.** The loader writes tensor-wide planes, the MMQ and GET_ROWS kernels read row-local ones, and MMQ never reads half of each block. Off by default and never enabled in production |
+| 128-value KV blocks (`q8_0_128`, `q6_0_128`) | compile, and flash attention supports them, but the tile path mis-reads when a K chunk is 64 values wide. Not used; the served KV is q8_0 with 32-value blocks |
+| indexed bias on the attention mask | API only: no backend reads the extra sources, so a model that asked for it would silently get attention without the bias |
+| build fixes (two attention kernels, two dangling enums, UI assets) | required to compile at all; see [KNOWN-ISSUES.md](docs/pascal/KNOWN-ISSUES.md) |
+
+The full list, with file and line references, is in [KNOWN-ISSUES.md](docs/pascal/KNOWN-ISSUES.md). Nothing in that table touches the served numbers except where it says so.
+
+## The branch
+
+```
+1   snapshot: the base fork at 0162ff450, minus the machine's private notes
+15  the production delta, one commit per feature
++   the build fix and the documentation
 ```
 
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
+The tree at the last code commit is the tree that serves the model, and that is checkable: [VERIFY.md](docs/pascal/VERIFY.md) gives the hashes and the commands. The commits are meant to be read, not bisected — the base has four compile breaks, and the last one is only cleared by the fifteenth commit.
 
-Once installed:
+## Build
 
 ```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
-
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=60 -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Built-in web UI against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Built-in web UI against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+Three things that matter here:
 
-## Description
+- **Build for `sm_60` only.** A second architecture silently disables the Pascal-specific paths: `mmvq.cu` gates its tuning on `__CUDA_ARCH_LIST__ == 600`.
+- **Do not assume FP16 is slow on this card.** GP100 runs it at 2:1 over FP32; the 1:64 ratio belongs to GP104/106/107. The fastest prefill kernel here is an HFMA2 fold GEMM, and it only makes sense because of that ratio.
+- The web UI assets come from a bundle published per build number, and that bundle is missing a file (`workbox[hash].js`), so this branch drops it and embeds no page: the server builds and serves its API. `scripts/build-sm60.sh` runs the command above.
 
-The main goal of `llama.cpp` is to enable LLM (and VLM) inference with minimal setup and state-of-the-art performance on
-a wide range of hardware - locally and in the cloud.
+## Run
 
-- Plain C/C++ implementation without any dependencies
-- Apple silicon is a first-class citizen - optimized via ARM NEON, Accelerate and Metal frameworks
-- AVX, AVX2, AVX512 and AMX support for x86 architectures
-- RVV, ZVFH, ZFH, ZICBOP and ZIHINTPAUSE support for RISC-V architectures
-- 1.5-bit, 2-bit, 3-bit, 4-bit, 5-bit, 6-bit, and 8-bit integer quantization for faster inference and reduced memory use
-- Custom CUDA kernels for running LLMs on NVIDIA GPUs (support for AMD GPUs via HIP and Moore Threads GPUs via MUSA)
-- Vulkan and SYCL backend support
-- CPU+GPU hybrid inference to partially accelerate models larger than the total VRAM capacity
+The flags are upstream's; the fork's work is in the kernels and the backends, so nothing here needs a special switch.
 
-The `llama.cpp` project is build on top of the [ggml](https://github.com/ggml-org/ggml) library.
+```sh
+llama-server \
+  --model     /path/to/model-Q4_1.gguf \
+  --mmproj    /path/to/mmproj-Q8_0.gguf --mmproj-device CUDA1 \
+  --n-gpu-layers 99 --split-mode tensor --tensor-split 1,1 --parallel 1 \
+  --ctx-size 262144 --batch-size 2048 --ubatch-size 1024 \
+  --cache-type-k q8_0 --cache-type-v q8_0 --cache-ram 9216 --ctx-checkpoints 16 \
+  --flash-attn on --fit off --load-mode dio \
+  --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-n-ubatch 64 \
+  --n-gpu-layers-draft 99 --draft-p-min 0.2 \
+  --cache-type-k-draft q8_0 --cache-type-v-draft q8_0 \
+  --jinja --temp 1.0 --top-k 20 --top-p 0.95 --min-p 0.0
+```
 
-## Supported backends
+`--fit off` is deliberate: this setup loads the whole model or dies, instead of auto-adjusting to fit. The projector is pinned to the second card because that is the one with room.
 
-| Backend | Target devices |
-| --- | --- |
-| [BLAS](docs/build.md#blas-build) | All |
-| [BLIS](docs/backend/BLIS.md) | All |
-| [CANN](docs/build.md#cann) | Huawei Ascend NPU |
-| [CUDA](docs/build.md#cuda) | Nvidia GPU |
-| [HIP](docs/build.md#hip) | AMD GPU |
-| [Hexagon](docs/backend/snapdragon/README.md) | Snapdragon |
-| [IBM zDNN](docs/backend/zDNN.md) | IBM Z & LinuxONE |
-| [MUSA](docs/build.md#musa) | Moore Threads GPU |
-| [Metal](docs/build.md#metal-build) | Apple Silicon |
-| [OpenCL](docs/backend/OPENCL.md) | Adreno GPU |
-| [OpenVINO [In Progress]](docs/backend/OPENVINO.md) | Intel CPUs, GPUs, and NPUs |
-| [RPC](https://github.com/ggml-org/llama.cpp/tree/master/tools/rpc) | All |
-| [SYCL](docs/backend/SYCL.md) | Intel GPU |
-| [VirtGPU](docs/backend/VirtGPU.md) | VirtGPU APIR |
-| [Vulkan](docs/build.md#vulkan) | GPU |
-| [WebGPU](docs/build.md#webgpu) | All |
-| [ZenDNN](docs/build.md#zendnn) | AMD CPU |
+## Documents
 
-## Documentation
+| | |
+|---|---|
+| [docs/pascal/](docs/pascal/README.md) | this deployment: protocol, results, the nulls, per-commit effects, known issues |
+| [docs/pascal/RESULTS.md](docs/pascal/RESULTS.md) | every number, including the ones that did not work |
+| [docs/pascal/KNOWN-ISSUES.md](docs/pascal/KNOWN-ISSUES.md) | what is wrong in this tree and was left alone, with the evidence |
+| [docs/pascal/METHOD.md](docs/pascal/METHOD.md) | how a number is taken here, and the traps that cost the most time |
+| [p100-docs/](p100-docs/README.md) | the fork's own guide: quickstart, build, every change, findings |
+| [ATTRIBUTION.md](ATTRIBUTION.md) | who wrote what, and which upstream pull requests were evaluated |
 
-#### Tools
+## License
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [GBNF grammars](grammars/README.md)
-
-#### Development
-
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
-
-## Contributing
-
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
-
-## Acknowledgements
-
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [nothings/stb](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+MIT, as llama.cpp. The upstream `LICENSE` is unmodified, and every file added here is under the same terms.
