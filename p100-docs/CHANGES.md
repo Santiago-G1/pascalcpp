@@ -1,7 +1,7 @@
 # Changes
 
 Every code change in the fork, grouped by what it touches. Measurements are on 2x Tesla
-P100-PCIE-16GB, Qwen3.8-27B Q6_K, q4_0 KV cache, `-sm tensor`. [`../OPTLOG.md`](../OPTLOG.md) has
+P100-PCIE-16GB, Qwen3.8-27B Q6_K, q4_0 KV cache, `-sm tensor`. the attempt log (not published; see [`../docs/pascal/VERIFY.md`](../docs/pascal/VERIFY.md)) has
 the attempt-by-attempt record, including everything that was reverted.
 
 ## 1. `mul_mat_vec_q`: the decode matvec

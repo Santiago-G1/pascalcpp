@@ -2,7 +2,7 @@
 
 What worked, what didn't, what transfers to other Pascal cards, and the measurement mistakes
 that cost the most time. The change list is [CHANGES.md](CHANGES.md); the raw record is
-[`../OPTLOG.md`](../OPTLOG.md).
+the attempt log (not published; see [`../docs/pascal/VERIFY.md`](../docs/pascal/VERIFY.md)).
 
 ## What binds on a P100
 

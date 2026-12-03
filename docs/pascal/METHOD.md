@@ -17,8 +17,16 @@ Most of the negative results in [RESULTS.md](RESULTS.md) were caught by this pro
 
 ## Quality gates
 
-- **Perplexity** on a pinned corpus, `tools/ppl-orig.txt` (30 chunks, 420,098 bytes, `-c 4096 -fa on -sm tensor -ctk q8_0 -ctv q8_0 -ub 1024`). The corpus ships in this repository so the band is reproducible; it is a concatenation of llama.cpp's own documentation, not a private dataset. Reference on the 27B hybrid: **2.6485 ± 0.02077**.
+- **Perplexity** on a pinned corpus, `tools/ppl-orig.txt`: 420,098 bytes, sha256 `b18e21d1353cdc19…`, 30 chunks. It ships here so the band is reproducible; it is a concatenation of llama.cpp's own documentation, not a private dataset. The command:
+
+  ```sh
+  ./build-sm60/bin/llama-perplexity -m <model> -f tools/ppl-orig.txt \
+      -c 4096 -fa on -sm tensor -ctk q8_0 -ctv q8_0 -ub 1024
+  ```
+
+  The band below belongs to **that** corpus: a different one reads 2.7566 on any build, stock included, and gating on it once reverted good work. Treat 2.6485 as a regression gate on this corpus, not as a portable quality score. Reference on the 27B hybrid: **2.6485 ± 0.02077**.
 - **Canary hash**: a greedy request whose exact output is hashed. Cheap and fast, but note two traps found the hard way:
+  - the exact prompt and hash are **not published** (they are part of the machine's records), so a canary here is a local regression check, not a shared one;
   - it depends on the **slot history**, so a canary is only comparable if the server was restarted and the slot is clean;
   - a leftover environment drop-in can move it, and then every later conclusion is wrong. Check the service's environment before interpreting a changed hash.
 - Perplexity does **not** exercise the server's state path (it runs `llama-perplexity`). For server-side changes the canary and a conversation harness are the gates; perplexity is necessary but blind.

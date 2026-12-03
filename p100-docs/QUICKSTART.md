@@ -1,5 +1,12 @@
 # Quickstart
 
+> **Inherited guide.** This directory documents Kmic-68's `p100-optimizations` branch (fork commit
+> `781cb4220`): Qwen3.8-27B at Q6_K with a q4_0 KV cache, ubatch 2048. This repository is a
+> different branch (`p100`) with a different configuration, so the clone command, the numbers and
+> the gate band below are **not** this tree's. For this branch see [`../README.md`](../README.md)
+> and [`../docs/pascal/`](../docs/pascal/README.md). `OPTLOG.md` is not published.
+
+
 For two Tesla P100-16GB cards (or other Pascal sm_60 cards) running Qwen3.8-27B Q6_K with its
 built-in MTP head. Build first: see [BUILD.md](BUILD.md).
 

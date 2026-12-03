@@ -2,17 +2,24 @@
 
 The claim in the root [README](../../README.md) is that the code here is the tree that serves the model in production. That is checkable.
 
-## The three hashes
+## The hashes
 
 | What | Commit | Tree |
 |---|---|---|
 | snapshot of the base, Kmic-68's `0162ff450`, minus the machine's private notes | `9cc8c24` | `bca86cde3d28a87dee2b9b8f0b65b0d0c3120ce4` |
 | the production delta applied — **this is the code that runs** | `b71375e` | `7ff2f33443042e1b6748590802a446a43c40dc4f` |
-| the build fix, the publication cleanup and the documentation | the commits after it | — |
+| the production checkout it reproduces (not in this repository) | — | `78eb4a8a84bc2a806016e478f7612e1ec1e9a121` |
+| build fix, comment cleanup, path redaction, corpus, documentation | the commits after it | — |
+
+The tip is therefore **not** byte-identical: it is the anchor plus a build fix and a set of edits that change no statement. `git diff b71375e HEAD -- '*.c' '*.cpp' '*.h' '*.cuh' '*.cu'` shows the seven comments, nothing else.
 
 ```sh
 git rev-parse 9cc8c24^{tree}
 # bca86cde3d28a87dee2b9b8f0b65b0d0c3120ce4
+
+# 78eb4a8a84bc2a806016e478f7612e1ec1e9a121 is the tree of the *unmodified* production
+# checkout, computed on the machine that runs it. It is not in this repository: it is the
+# number the 15 patches have to reproduce, and the reason the delta is what it claims.
 
 git diff --stat 9cc8c24 b71375e
 # 56 files changed, 1700 insertions(+), 102 deletions(-)

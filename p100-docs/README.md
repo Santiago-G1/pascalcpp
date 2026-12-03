@@ -1,5 +1,12 @@
 # llama.cpp for 2x Tesla P100
 
+> **Inherited guide.** This directory documents Kmic-68's `p100-optimizations` branch (fork commit
+> `781cb4220`): Qwen3.8-27B at Q6_K with a q4_0 KV cache, ubatch 2048. This repository is a
+> different branch (`p100`) with a different configuration, so the clone command, the numbers and
+> the gate band below are **not** this tree's. For this branch see [`../README.md`](../README.md)
+> and [`../docs/pascal/`](../docs/pascal/README.md). `OPTLOG.md` is not published.
+
+
 A fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) with CUDA work for Pascal (sm_60),
 which upstream mostly leaves on generic paths. It is tuned for two
 Tesla P100-PCIE-16GB cards, tensor-split, running Qwen3.8-27B Q6_K with a q4_0 KV cache. Other quant
@@ -37,7 +44,7 @@ Perplexity 2.6101, all-fp32 2.6095; at this size perplexity can't separate them,
 | [FINDINGS.md](FINDINGS.md) | what worked, what failed, what transfers to other Pascal cards, and the measurement traps |
 | [BUILD.md](BUILD.md) | building from source and verifying a build |
 | [THREE-GPU.md](THREE-GPU.md) | measurements on three P100s from a contributor: NCCL, graphs, cancel latency |
-| [`../OPTLOG.md`](../OPTLOG.md) | the full record: every attempt, kept or reverted, with numbers |
+| the attempt log (not published; see [`../docs/pascal/VERIFY.md`](../docs/pascal/VERIFY.md)) | the full record: every attempt, kept or reverted, with numbers |
 
 Windows: [PhoenixGames105/llama.cpp](https://github.com/PhoenixGames105/llama.cpp) is a community port of this fork
 that builds with MSVC. Its source fixes are merged here; for Windows build steps and support, see that repository.

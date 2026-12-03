@@ -15,7 +15,7 @@ This repository is a continuation of work done by others. Nothing here was built
 
 ### The production delta
 
-The 15 commits above that snapshot are the working-tree delta the machine was carrying uncommitted (its own attempt log and handoff bundle are not published; see [docs/pascal/VERIFY.md](docs/pascal/VERIFY.md)): the fork author's in-flight kernel work, the tuning done on that machine, and the measurements behind each change. They are published verbatim — same code, same order of effects — because the tree that serves the model is the reference here, not a cleaned-up reconstruction. Where a change is a fix to the base instead of an addition (the two compile breaks, the arch table), the commit message says so.
+The 15 commits above that snapshot are the working-tree delta the machine was carrying uncommitted, authored by **Santiago-G1**; the snapshot content under them is Kmic-68's. Its own attempt log and handoff bundle are not published (see [docs/pascal/VERIFY.md](docs/pascal/VERIFY.md)): the fork author's in-flight kernel work, the tuning done on that machine, and the measurements behind each change. They are published as they are, except for the redactions, the path substitutions and the seven comments listed in [docs/pascal/VERIFY.md](docs/pascal/VERIFY.md): the tree that serves the model is the reference here, not a cleaned-up reconstruction. Where a change is a fix to the base instead of an addition (the two compile breaks, the arch table), the commit message says so.
 
 The measurement protocol, the nulls and the numbers are in [docs/pascal/](docs/pascal/).
 
@@ -27,7 +27,7 @@ The measurement protocol, the nulls and the numbers are in [docs/pascal/](docs/p
 
 ## Upstream changes evaluated
 
-These upstream pull requests were read, and either adopted, measured as neutral, or rejected with a reason. The verdicts are in [docs/pascal/RESULTS.md](docs/pascal/RESULTS.md).
+These upstream pull requests were read, and either adopted, measured as neutral, or rejected with a reason. The verdicts are in the table above.
 
 | Upstream | Subject | Verdict here |
 |---|---|---|

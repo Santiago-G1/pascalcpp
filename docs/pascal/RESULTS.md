@@ -29,18 +29,21 @@ A cached turn with 14 new tokens costs **355-362 ms**. What is inside it, from t
 | Two decode batches | ~110 ms | The batch is split 4 tokens before the end so a checkpoint can exist with `pos_max < pos_next`, which is what the restore search requires |
 | Everything else | ~25-30 ms | sampler, HTTP, chat layer |
 
-Measured separately, the copies run at ~1.7 GB/s against a ~1.5 GB/s ceiling for the half that crosses the x4 link: the cost is the link, not the code.
+Two other numbers appear in this file and in [ROADMAP](ROADMAP.md), and they measure different things:
 
-An earlier note in this file put the checkpoint cost at 176 ms (two 88 ms copies). That is the same work counted per checkpoint rather than per turn, and it does not add up against the 139 + 86 ms measured on the save and restore paths; the numbers above are the ones taken from those two paths.
+- **176 ms** (two 88 ms copies) was an early per-checkpoint estimate. The same work counted per turn is the 139 + 86 ms above.
+- **136 → 104 ms** is the *standalone* restore path measured while trying to batch the synchronisations. It is not the in-turn restore, and it is why that attempt looked like a win in isolation and moved nothing on the turn.
+
+What the copies do is set by the link: ~1.7 GB/s aggregate against a ~1.5 GB/s ceiling for the half that crosses the x4 card, so the cost is the wire, not the code.
 
 ## Nulls
 
-Each of these was implemented or configured, measured, and discarded. They are listed so nobody spends another night on them.
+Some of these were measured before this deployment moved from the inherited Q6_K/q4_0 configuration to Q4_1 with a q8_0 KV; where the number only makes sense in that earlier setup, the row says so. Each was implemented or configured, measured, and discarded. They are listed so nobody spends another night on them.
 
 | Candidate | Result |
 |---|---|
 | AllReduce decode path (knobs, block count, backoff, pool depth) | already at the link floor: 64 exchanges × ~29 µs = 1.86 ms/token, floor ~1.7 ms. Five separate nulls on its own knobs |
-| Copy-engine path for 20 KB batch-1 exchanges | null (72.4 vs 72.3 t/s) |
+| Copy-engine path for 20 KB batch-1 exchanges | null (72.4 vs 72.3 t/s — measured on the inherited Q6_K/q4_0 configuration, before this deployment switched to Q4_1/q8_0) |
 | `GGML_CUDA_GRAPH_OPT=1` | null |
 | P2P on/off | null |
 | Batch size 1024 vs 2048 | null |
@@ -61,7 +64,7 @@ Each of these was implemented or configured, measured, and discarded. They are l
 | `ctx-checkpoints 0` | turn −53 %, but the next turn reprocesses the conversation (~5 s) |
 | Evicting the superseded checkpoint | the server already replaces the index, but still copies twice; the guard never fires |
 | Caching the state in VRAM (`ON_DEVICE`) | works, but **2.1× slower** (770 vs 358 ms): the `mbufs` machinery dominates, not the synchronisations |
-| Batching the state copies | restores 136 → 104 ms in that run (the per-turn accounting above, 139 + 86, comes from a different pair of runs), but the user-facing turn does not move (355 vs 358) |
+| Batching the state copies | the standalone restore path went 136 → 104 ms, but the user-facing turn did not move (355 vs 358). The 139 + 86 ms above is the in-turn save and restore, a different measurement; see the note under that table |
 | Porting GDN replay (#31669) | −289 MiB VRAM and a latent bug fix, **not** latency; it would grow the checkpoint by ~10 MiB and add 144 transfers |
 | Moving GPU1 to an x16 slot | impossible: the board has no free PCIe port |
 
@@ -95,5 +98,4 @@ Wins that are in the base fork and that this project keeps:
 |---|---|
 | VRAM pool trim (`LLAMA_TRIM_VRAM=1`) | −420 MiB per card |
 | Embedding service on CPU | −942 MiB |
-| Router without a CUDA context | −512 MiB |
 | Meta compute buffer, per-device sizing | ~120 MiB per card, but costs +25-35 ms per graph rebuild: not worth it while 2 GB are free |

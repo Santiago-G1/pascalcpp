@@ -2,23 +2,25 @@
 
 A fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) with CUDA work for **Pascal (sm_60)**, which upstream leaves on generic paths.
 
-This branch is not a showcase: it is the tree that runs on one machine — two P100s, a 27B hybrid at Q4_1 with a q8_0 KV cache and a 262144-token window, one user — imported commit by commit so the delta can be read and checked. The record of what was measured, and of what failed, is in [docs/pascal/](docs/pascal/README.md).
+This branch is not a showcase: it is the tree that runs on one machine — the author's live server, one user, two P100s, a 27B hybrid at Q4_1 with a q8_0 KV cache and a 262144-token window — imported commit by commit so the delta can be read and checked. The record of what was measured, and of what failed, is in [docs/pascal/](docs/pascal/README.md).
+
+The numbers below are from that server's own records. The published tree was verified by building it and by comparing tree hashes, **not** by re-running the benchmarks; [KNOWN-ISSUES.md](docs/pascal/KNOWN-ISSUES.md) says what that means.
 
 ## Results
 
-The deployment below, on the hardware and configuration described in the next section.
+Measured on the hardware described in the next section.
 
 | | value | how |
 |---|---|---|
 | prefill, `pp2048` | **442.6 t/s** | 4 reps; the measured ceiling is ~469 |
-| prefill at 20k / 90k / 246k | 318-320 / ~273 / 203.2 t/s | production requests; 246k = 257,398 tokens |
+| prefill at 20k / 90k / 246k | 318-320 / ~273 / 203.2 t/s | served configuration, single requests from the live server's log (unpublished trace); the 246k point is a 257,398-token prompt |
 | decode, `tg256` | **31.7-32.1 t/s** | seed 42, greedy, no speculative decoding |
 | decode with MTP, prose at 262k | **36.3 t/s** | 62 % draft acceptance, n-max 2 |
 | perplexity | **2.6485 ± 0.0208** | q4_1 weights, q8_0 KV, 30 chunks; the quality gate |
-| VRAM | 13.6 / 14.4 GiB | weights + KV at 262144 + projector |
+| VRAM | 13.6 / 14.4 GiB on GPU0 / GPU1 at rest, 13.9 / 14.6 after the first long prompt | weights + KV at 262144 + projector |
 | interactive turn | 355-362 ms | 14 new tokens on a warm prefix; 225 ms of it is state traffic |
 
-The fork's own guide ([`p100-docs/`](p100-docs/README.md)) reports higher prefill numbers, up to 493 t/s. That is a different configuration — Qwen3.8-27B at Q6_K with a q4_0 KV and a 2048 ubatch, against this one's Q4_1 with q8_0 KV and 1024. Both are correct measurements of two different setups; do not mix them.
+The inherited guide in [`p100-docs/`](p100-docs/README.md) belongs to a different branch and a different configuration — Qwen3.8-27B at Q6_K with a q4_0 KV cache and a 2048 ubatch, against this one's Q4_1 with q8_0 KV and 1024. **None of its numbers are this tree's**: not the higher prefill (up to 493 t/s), not the decode (33.2 t/s), not the MTP figure (54 t/s), not the perplexity (2.6101) and certainly not its gate band. Both sets are correct measurements of two different setups; do not mix them.
 
 ## The setup, and what it rules out
 
@@ -33,7 +35,7 @@ Two Tesla P100-PCIE-16GB (GP100, sm_60), CUDA 12.8. Every number on this page wa
 | **One user, one slot** | No batching under load, no multi-tenant numbers. Throughput here is latency, not aggregate |
 | Achievable bandwidth is ~605 GB/s per card, not the 732 on the sheet; long prefill runs against the power cap (~1290 MHz at 175 W) | Decode runs at 87-93 % of its measured floor. There is no bandwidth left to win |
 
-The measurement rules that follow from this hardware are in [METHOD.md](docs/pascal/METHOD.md), and they matter as much as the numbers: fixed seed, three repetitions, ABBA, temperature recorded. A change under **1.5 %** is not adopted, and with the cards' temperature uncontrolled anything under ~2 % is not code in the first place.
+The measurement rules that follow from this hardware are in [METHOD.md](docs/pascal/METHOD.md), and they matter as much as the numbers. Under ABBA with both starting temperatures recorded, the noise is ±0.2 % and a change is adopted at **≥1.5 %**. Across sessions the thermal drift alone reaches ~2 %, so a difference below that, measured with the cards at different temperatures, is not evidence of anything.
 
 ## What works, and what does not
 
@@ -45,7 +47,7 @@ The 15 commits in this branch are not all wins. Publishing only the wins would m
 | checkpoint dedup (`LLAMA_CKPT_DEDUP`) | works, **−30.5 % on short turns**, neutral on ~14-token messages |
 | VMM pool trim (`LLAMA_TRIM_VRAM`) | works in this configuration, **−420 MiB per card** after a long request. It does not make the device current before `cuMemUnmap`, and the meta-backend forwarding looks up a name nothing registers: both latent, see KNOWN-ISSUES |
 | GDN state read in place | works, −0.83 ms per verify pass, text byte-identical. The index array is 16 KiB per device with a thread-local cursor, so two contexts driving the backend can collide, and the optimisation silently stops applying past 4096 tokens in a graph |
-| router without a CUDA context | works, **−512 MiB** of driver memory |
+| router without a CUDA context | works, **−512 MiB** of driver memory (this one is in the branch; the base fork's win is the AllReduce) |
 | draft length by depth + acceptance guards | the guards are always on; the depth switch is **off** by default and stays off unless you set it |
 | `q4_1_soa` (`LLAMA_Q4_1_SOA`) | **does not work as published.** The loader writes tensor-wide planes, the MMQ and GET_ROWS kernels read row-local ones, and MMQ never reads half of each block. Off by default and never enabled in production |
 | 128-value KV blocks (`q8_0_128`, `q6_0_128`) | compile, and flash attention supports them, but the tile path mis-reads when a K chunk is 64 values wide. Not used; the served KV is q8_0 with 32-value blocks |
@@ -53,16 +55,6 @@ The 15 commits in this branch are not all wins. Publishing only the wins would m
 | build fixes (two attention kernels, two dangling enums, UI assets) | required to compile at all; see [KNOWN-ISSUES.md](docs/pascal/KNOWN-ISSUES.md) |
 
 The full list, with file and line references, is in [KNOWN-ISSUES.md](docs/pascal/KNOWN-ISSUES.md). Nothing in that table touches the served numbers except where it says so.
-
-## The branch
-
-```
-1   snapshot: the base fork at 0162ff450, minus the machine's private notes
-15  the production delta, one commit per feature
-+   the build fix and the documentation
-```
-
-The tree at commit 16 — the last of the delta — is the tree that serves the model, and that is checkable: [VERIFY.md](docs/pascal/VERIFY.md) gives the hashes and the commands. The commits after it rewrite seven comments, remove the material that does not belong in public, and add this documentation; none of them changes a statement. The commits are meant to be read, not bisected — the base has four compile breaks, and the last one is only cleared by the fifteenth.
 
 ## Build
 
@@ -79,10 +71,11 @@ Four things that matter here:
 - **Do not assume FP16 is slow on this card.** GP100 runs it at 2:1 over FP32; the 1:64 ratio belongs to GP104/106/107. The fastest prefill kernel here is an HFMA2 fold GEMM, and it only makes sense because of that ratio.
 - The web UI assets come from a bundle published per build number, and that bundle is missing a file (`workbox[hash].js`), so this branch drops it and embeds no page: the server builds and serves its API. The CUDA files are compiled with `-use_fast_math` unconditionally: there is no CMake switch for it, and the quality gate (2.6485) was calibrated with it on.
 
-`scripts/build-sm60.sh` runs the command above. Both binaries and libraries land in `bin/`, so the server needs that directory on the library path:
+`scripts/build-sm60.sh` runs the command above into `build-sm60/`, and both the binaries and the libraries land in its `bin/`, so the server needs that directory on the library path:
 
 ```sh
-export LD_LIBRARY_PATH="$PWD/build/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$PWD/build-sm60/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+./build-sm60/bin/llama-server --version
 ```
 
 ## Run
@@ -90,7 +83,7 @@ export LD_LIBRARY_PATH="$PWD/build/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 Almost every flag here is upstream's; the base fork adds `--spec-draft-n-ubatch`, and the work in this branch is in the kernels and the backends, not in the command line.
 
 ```sh
-llama-server \
+./build-sm60/bin/llama-server \
   --model     /path/to/model-Q4_1.gguf \
   --mmproj    /path/to/mmproj-Q8_0.gguf --mmproj-device CUDA1 \
   --n-gpu-layers 99 --split-mode tensor --tensor-split 1,1 --parallel 1 \
@@ -103,7 +96,17 @@ llama-server \
   --jinja --temp 1.0 --top-k 20 --top-p 0.95 --min-p 0.0
 ```
 
-`--fit off` is deliberate: this setup loads the whole model or dies, instead of auto-adjusting to fit. The projector is pinned to the second card because that is the one with room. `--n-gpu-layers-draft` only applies to a separate draft model; with the built-in MTP head the draft inherits the target's offload, so it is here to match the served argv rather than because it does anything.
+`--fit off` is deliberate: this setup loads the whole model or dies, instead of auto-adjusting to fit. `--mmproj-device CUDA1` is where the served configuration puts the projector; with it loaded the free margins are 1.7 GiB on GPU0 and 0.5 GiB on GPU1, which is the number to watch before enabling anything else. `--n-gpu-layers-draft` only applies to a separate draft model: with the built-in MTP head the draft inherits the target's offload, so it is here to match the served argv, not because it does anything.
+
+## The branch
+
+```
+1   snapshot: the base fork at 0162ff450, minus the machine's private notes
+15  the production delta, one commit per feature
++   the build fix and the documentation
+```
+
+The tree at commit 16 — the last of the delta — is the tree that serves the model, and that is checkable: [VERIFY.md](docs/pascal/VERIFY.md) gives the hashes and the commands. The commits after it rewrite seven comments, remove the material that does not belong in public, and add this documentation; none of them changes a statement. The commits are meant to be read, not bisected — the base has four compile breaks, and the last one is only cleared by the fifteenth.
 
 ## Documents
 
@@ -113,7 +116,8 @@ llama-server \
 | [docs/pascal/RESULTS.md](docs/pascal/RESULTS.md) | every number, including the ones that did not work |
 | [docs/pascal/KNOWN-ISSUES.md](docs/pascal/KNOWN-ISSUES.md) | what is wrong in this tree and was left alone, with the evidence |
 | [docs/pascal/METHOD.md](docs/pascal/METHOD.md) | how a number is taken here, and the traps that cost the most time |
-| [p100-docs/](p100-docs/README.md) | the fork's own guide: quickstart, build, every change, findings |
+| [docs/pascal/ROADMAP.md](docs/pascal/ROADMAP.md) | what is left, and what lives inside the snapshot rather than in these commits |
+| [p100-docs/](p100-docs/README.md) | inherited guide for a different branch and configuration: quickstart, build, changes, findings. Its numbers are not this tree's |
 | [ATTRIBUTION.md](ATTRIBUTION.md) | who wrote what, and which upstream pull requests were evaluated |
 
 ## License
