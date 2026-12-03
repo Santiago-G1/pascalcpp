@@ -255,6 +255,21 @@ typedef struct {
 } block_q8_0;
 static_assert(sizeof(block_q8_0) == sizeof(ggml_half) + QK8_0, "wrong q8_0 block size/padding");
 
+#define QK6_0_128 128
+typedef struct {
+    ggml_half d;                 // delta
+    uint8_t   qs[QK6_0_128*3/4]; // 6-bit quants, 4 per 3 bytes
+} block_q6_0_128;
+static_assert(sizeof(block_q6_0_128) == sizeof(ggml_half) + QK6_0_128*3/4, "wrong q6_0_128 block size/padding");
+
+#define QK8_0_128 128
+#define QR8_0_128 1
+typedef struct {
+    ggml_half d;               // delta
+    int8_t  qs[QK8_0_128];     // quants
+} block_q8_0_128;
+static_assert(sizeof(block_q8_0_128) == sizeof(ggml_half) + QK8_0_128, "wrong q8_0_128 block size/padding");
+
 #define QK8_1 32
 typedef struct {
     GGML_EXTENSION union {

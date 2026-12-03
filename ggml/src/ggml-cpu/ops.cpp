@@ -5276,6 +5276,58 @@ static void ggml_compute_forward_get_rows_q(
     }
 }
 
+// Q4_1 SoA: the qs blocks are followed by the tensor-wide dm plane (4 B per block).
+static void ggml_compute_forward_get_rows_q4_1_soa(
+        const ggml_compute_params * params,
+              ggml_tensor * dst) {
+
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    const int64_t nc   = ne00;
+    const int64_t nr   = ggml_nelements(src1);
+    const int64_t qk   = ggml_blck_size(src0->type);
+    const char *  base = (const char *) src0->data;
+
+    assert(ne0  == nc);
+    assert(ne02 == ne11);
+    assert(ggml_nrows(dst) == nr);
+    assert(nc % qk == 0);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int dr = (nr + nth - 1)/nth;
+    const int ir0 = dr*ith;
+    const int ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t i = ir0; i < ir1; ++i) {
+        const int64_t i12 = i/(ne11*ne10);
+        const int64_t i11 = (i - i12*ne11*ne10)/ne10;
+        const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
+        const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
+
+        GGML_ASSERT(i01 >= 0 && i01 < ne01);
+
+        const char * qs_row = base + i01*nb01 + i11*nb02 + i12*nb03;
+        const char * dm_row = qs_row + (nc/qk)*16;
+        float *      y      = (float *) ((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3);
+
+        for (int64_t ib = 0; ib < nc/qk; ++ib) {
+            const ggml_fp16_t * dm = (const ggml_fp16_t *) (dm_row + ib*4);
+            const float d = GGML_FP16_TO_FP32(dm[0]);
+            const float m = GGML_FP16_TO_FP32(dm[1]);
+            const uint8_t * q = (const uint8_t *) (qs_row + ib*16);
+            for (int64_t j = 0; j < 16; ++j) {
+                y[ib*qk + j]      = d*(q[j] & 0x0F) + m;
+                y[ib*qk + j + 16] = d*(q[j] >> 4)   + m;
+            }
+        }
+    }
+}
+
 static void ggml_compute_forward_get_rows_f16(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
@@ -5406,6 +5458,10 @@ void ggml_compute_forward_get_rows(
     const ggml_tensor * src0 = dst->src[0];
 
     switch (src0->type) {
+        case GGML_TYPE_Q4_1_SOA:
+            {
+                ggml_compute_forward_get_rows_q4_1_soa(params, dst);
+            } break;
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q4_0:

@@ -260,7 +260,11 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        GGML_TYPE_Q4_1_SOA = 44, // night: Q4_1 with the qs (16 B, aligned) and dm (4 B) in separate planes
+
+        GGML_TYPE_Q8_0_128 = 45,
+        GGML_TYPE_Q6_0_128 = 46,
+        GGML_TYPE_COUNT   = 47,
     };
 
     // [TAG_GGML_PREC]

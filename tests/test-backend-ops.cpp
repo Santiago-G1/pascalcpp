@@ -127,7 +127,11 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
         }
 
         std::vector<uint8_t> dataq(ggml_row_size(tensor->type, nels));
-        {
+        if (tensor->type == GGML_TYPE_Q4_1_SOA) {
+            // the SoA layout is row-local: quantize full rows so the dm plane is per row
+            const int64_t nrows = nels / tensor->ne[0];
+            ggml_quantize_chunk(tensor->type, data.data(), dataq.data(), 0, nrows, tensor->ne[0], im);
+        } else {
             // parallel quantization by block
             size_t blck_size = ggml_blck_size(tensor->type);
             size_t n_blocks = nels / blck_size;
@@ -10534,7 +10538,7 @@ struct test_falcon : public test_llm {
 // ###########################################
 static const ggml_type all_types[] = {
     GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16,
-    GGML_TYPE_Q4_0, GGML_TYPE_Q4_1,
+    GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_1_SOA,
     GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
     GGML_TYPE_Q8_0,
     GGML_TYPE_Q1_0,
