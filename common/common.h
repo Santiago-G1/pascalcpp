@@ -1356,6 +1356,7 @@ struct common_prompt_checkpoint {
     common_state_data data_tgt;
     common_state_data data_dft;
 
+
     // (optional) speculative-decoding implementation state stashed with the checkpoint
     // (e.g. eagle3's deferred-boundary g_embd row)
     std::vector<uint8_t> data_spec;

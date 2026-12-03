@@ -278,6 +278,11 @@ struct server_slot {
     // LLAMA_CKPT_SKIP_CURRENT=0 copies it again.
     int64_t ckpt_current = -1;
 
+
+
+
+
+
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
 
@@ -2857,6 +2862,22 @@ private:
 
         cur.id_task = id_task;
 
+        // A checkpoint a few tokens back restores the same state for a fraction of the price: the
+        // copy is ~90 ms and the next turn only re-evaluates those few tokens (~3 ms each).
+        {
+            static const int64_t dedup = [] { const char * e = getenv("LLAMA_CKPT_DEDUP"); return e ? atoll(e) : 8; }();
+            const int64_t n_tok = slot.prompt.n_tokens() - n_tokens_cur;
+            if (dedup > 0) {
+                for (const auto & ck : slot.prompt.checkpoints) {
+                    if (ck->id_task == id_task && ck->n_tokens <= n_tok && n_tok - ck->n_tokens <= dedup) {
+                        SLT_DBG(slot, "skipping checkpoint at n_tokens = %" PRId64 " (one at %" PRId64 " is %" PRId64 " tokens back)\n",
+                                n_tok, ck->n_tokens, n_tok - ck->n_tokens);
+                        return;
+                    }
+                }
+            }
+        }
+
         // [TAG_CHECKPOINTS_FIX_POS_MIN]
         // TODO: here we incorrectly deterimne that the saved checkpoint data covers the [pos_min, pos_max] range
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
@@ -4392,7 +4413,6 @@ private:
                                 }
 
                                 if (pos_min >= pos_min_thold) {
-                                    // search for a context checkpoint
                                     const auto it = std::find_if(
                                         slot.prompt.checkpoints.rbegin(),
                                         slot.prompt.checkpoints.rend(),
