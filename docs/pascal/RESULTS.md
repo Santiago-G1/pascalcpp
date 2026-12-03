@@ -11,7 +11,7 @@ Reference model: 27B-class hybrid (gated delta net), Q4_1 weights, q8_0 KV, `-sm
 | `pp2048` | **442.6 t/s** | 4 reps; ceiling ~469 t/s |
 | Prefill at 20k | 318-320 t/s | production request |
 | Prefill at 90k | ~273 t/s | production request |
-| Prefill at 246k | 203.2 t/s | 257,398 tokens, no OOM |
+| Prefill at 257k | 203.2 t/s | 257,398 tokens, no OOM |
 | `tg256` | **31.7-32.1 t/s** | seed 42, greedy |
 | Decode with MTP, prose, 262k | 36.3 t/s | 62 % draft acceptance, n-max 2 |
 | Perplexity | 2.6485 ± 0.0208 | q4_1, KV q8_0, 30 chunks |

@@ -11,7 +11,7 @@ The claim in the root [README](../../README.md) is that the code here is the tre
 | the production checkout it reproduces (not in this repository) | — | `78eb4a8a84bc2a806016e478f7612e1ec1e9a121` |
 | build fix, comment cleanup, path redaction, corpus, documentation | the commits after it | — |
 
-The tip is therefore **not** byte-identical: it is the anchor plus a build fix and a set of edits that change no statement. `git diff b71375e HEAD -- '*.c' '*.cpp' '*.h' '*.cuh' '*.cu'` shows the seven comments, nothing else.
+The tip is therefore **not** byte-identical: it is the anchor plus a build fix and a set of edits that change no statement. `git diff b71375e HEAD -- '*.c' '*.cpp' '*.h' '*.cuh' '*.cu'` shows ten files and nothing but comment lines: 17 insertions, 19 deletions.
 
 ```sh
 git rev-parse 9cc8c24^{tree}

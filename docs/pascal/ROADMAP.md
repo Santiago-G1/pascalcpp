@@ -2,7 +2,7 @@
 
 ## Extracted, at last
 
-The CUDA work is no longer "in the base fork". The 15 commits above the snapshot are the whole uncommitted delta the production build carried, split by feature, and the tip tree is byte-identical to it. If a change was in the tree that serves the model, it is one of those commits.
+The CUDA work is no longer "in the base fork". The 15 commits above the snapshot are the whole uncommitted delta the production build carried, split by feature, and the tree at `b71375e` is byte-identical to it. If a change was in the tree that serves the model, it is one of those commits.
 
 ## What is still inside the base snapshot
 

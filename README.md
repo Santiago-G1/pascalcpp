@@ -13,11 +13,11 @@ Measured on the hardware described in the next section.
 | | value | how |
 |---|---|---|
 | prefill, `pp2048` | **442.6 t/s** | 4 reps; the measured ceiling is ~469 |
-| prefill at 20k / 90k / 246k | 318-320 / ~273 / 203.2 t/s | served configuration, single requests from the live server's log (unpublished trace); the 246k point is a 257,398-token prompt |
+| prefill at 20k / 90k / 257k | 318-320 / ~273 / 203.2 t/s | served configuration, single requests from the live server's log (unpublished trace); the 257k point is a 257,398-token prompt |
 | decode, `tg256` | **31.7-32.1 t/s** | seed 42, greedy, no speculative decoding |
 | decode with MTP, prose at 262k | **36.3 t/s** | 62 % draft acceptance, n-max 2 |
 | perplexity | **2.6485 ± 0.0208** | q4_1 weights, q8_0 KV, 30 chunks; the quality gate |
-| VRAM | 13.6 / 14.4 GiB on GPU0 / GPU1 at rest, 13.9 / 14.6 after the first long prompt | weights + KV at 262144 + projector |
+| VRAM | 13.6 / 14.4 GiB on GPU0 / GPU1 at rest; a 90k request takes both cards to 15,005 MiB and the vmm trim brings them back to 14,585 MiB | weights + KV at 262144 + projector |
 | interactive turn | 355-362 ms | 14 new tokens on a warm prefix; 225 ms of it is state traffic |
 
 The inherited guide in [`p100-docs/`](p100-docs/README.md) belongs to a different branch and a different configuration — Qwen3.8-27B at Q6_K with a q4_0 KV cache and a 2048 ubatch, against this one's Q4_1 with q8_0 KV and 1024. **None of its numbers are this tree's**: not the higher prefill (up to 493 t/s), not the decode (33.2 t/s), not the MTP figure (54 t/s), not the perplexity (2.6101) and certainly not its gate band. Both sets are correct measurements of two different setups; do not mix them.
@@ -31,7 +31,7 @@ Two Tesla P100-PCIE-16GB (GP100, sm_60), CUDA 12.8. Every number on this page wa
 | **No P2P between the cards.** Tensor split exchanges every layer through the host | The AllReduce is 64 exchanges × ~29 µs = **1.86 ms/token**, against a floor of ~1.7 ms. Five separate nulls on its own knobs measured flat |
 | **GPU0 is on PCIe Gen3 x16, GPU1 on the PCH's Gen2 x4**: 9.96 vs **1.50 GB/s** pinned copies (75 copies with a sync each) | The recurrent state is split 1:1, so half of every save crosses the x4 link: **139 ms to save + 86 ms to restore** per turn |
 | **The board has no free PCIe slot.** GPU1 cannot be moved to an x16 slot, now or later | The x4 link is a permanent floor, not a configuration mistake. "Put the card in the other slot" is not available |
-| **16 GiB per card, and the context is a requirement, not a tuning** | 262144 tokens at q8_0 KV = 8.7 GiB on top of 16.6 GB of weights: 13.6 / 14.4 GiB used at rest, 13.9 / 14.6 after the first long prompt. The KV must stay `q8_0` or `f16` |
+| **16 GiB per card, and the context is a requirement, not a tuning** | 262144 tokens at q8_0 KV = 8.7 GiB on top of 16.6 GB of weights: 13.6 / 14.4 GiB used at rest, 15,005 MiB per card after a 90k request, 14,585 MiB once the vmm trim runs. The KV must stay `q8_0` or `f16` |
 | **One user, one slot** | No batching under load, no multi-tenant numbers. Throughput here is latency, not aggregate |
 | Achievable bandwidth is ~605 GB/s per card, not the 732 on the sheet; long prefill runs against the power cap (~1290 MHz at 175 W) | Decode runs at 87-93 % of its measured floor. There is no bandwidth left to win |
 
@@ -39,7 +39,7 @@ The measurement rules that follow from this hardware are in [METHOD.md](docs/pas
 
 ## What works, and what does not
 
-The 15 commits in this branch are not all wins. Publishing only the wins would make the branch useless to anyone who tries to enable them.
+The 15 delta commits in this branch are not all wins. Publishing only the wins would make the branch useless to anyone who tries to enable them.
 
 | Change | State |
 |---|---|
