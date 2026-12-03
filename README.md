@@ -98,6 +98,35 @@ Almost every flag here is upstream's; the base fork adds `--spec-draft-n-ubatch`
 
 `--fit off` is deliberate: this setup loads the whole model or dies, instead of auto-adjusting to fit. `--mmproj-device CUDA1` is where the served configuration puts the projector; with it loaded the free margins are 1.7 GiB on GPU0 and 0.5 GiB on GPU1, which is the number to watch before enabling anything else. `--n-gpu-layers-draft` only applies to a separate draft model: with the built-in MTP head the draft inherits the target's offload, so it is here to match the served argv, not because it does anything.
 
+## The fast paths are off by default
+
+Most of the kernel work is on by default, but the two biggest wins are not:
+the fp16 expert GEMM is strictly opt-in, and Pascal gets **no CUDA graphs at
+all** until told to. A stock build of this tree, run with no environment set, is
+not the configuration in the table above. These are the variables the served
+binary runs with:
+
+| variable | served | default | what it changes |
+|---|---|---|---|
+| `GGML_CUDA_P60_MOE_GEMM` | `1` | off | the fp16 expert GEMM, the only fast MoE path on Pascal; without it MoE takes the generic one |
+| `GGML_CUDA_FA_FOLD` | `2` | `1` | fold the KV dequant into the attention GEMM: `1` for q4_0/q8_0, `2` also for f16 |
+| `GGML_CUDA_FA_FOLD_SPLIT` | `4` | — | how the fold splits across the two cards |
+| `GGML_CUDA_GEMM_FOLD_MINROWS` | `512` | — | below this row count the fold does not pay |
+| `GGML_CUDA_FA_GEMM_MINKV` | `1024` | — | depth at which the folded GEMM takes over from tile attention |
+| `GGML_CUDA_GRAPHS_PRE_VOLTA` | `4` | `0` | `0` is no graphs on Pascal; `4` captures the decode and the padded verify |
+| `LLAMA_SPEC_SAMPLE_TEMP` | `1.0` | — | the draft samples instead of taking its top token |
+| `LLAMA_SPEC_DRAFT_TOPK` | `20` | — | how many draft candidates are kept |
+| `LLAMA_SPEC_DRAFT_TOPP` | `0.95` | — | lossless: draft mass outside the target's nucleus is never accepted |
+| `LLAMA_SPEC_DRAFT_TOPP_DEPTH` | `16384` | — | above this depth the nucleus stops paying |
+| `LLAMA_CKPT_USER_SPLIT` | `1` | off | also checkpoint at the last user message (one extra copy per short turn) |
+| `GGML_CUDA_P2P` | `1` | — | no-op on this board: cross-device copies already stage through host RAM |
+
+A dash means this tree's source does not state a default; read it where the
+variable is read. Four more knobs live in host drop-ins rather than in this
+repository because they are about the machine, not the code: `LLAMA_TRIM_VRAM=1`,
+`GGML_CUDA_POOL_TRIM_MIN_MB=64`, `GGML_CUDA_GEMM_FOLD_SASS=0` and
+`LLAMA_SPEC_NMAX_DEEP_AT=200000`.
+
 ## The branch
 
 ```
