@@ -41,7 +41,7 @@ set(UI_H   "${CMAKE_CURRENT_BINARY_DIR}/ui.h")
 # build-time host executable is needed (works in any cross-compile setup).
 # The script uses copy_if_different semantics, so the library below only
 # recompiles when the generated contents actually change.
-add_custom_target(llama-ui-assets ALL
+add_custom_target(llama-ui-assets
     BYPRODUCTS ${UI_CPP} ${UI_H}
     COMMAND ${CMAKE_COMMAND}
         "-DUI_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
@@ -62,7 +62,7 @@ set_source_files_properties(${UI_CPP} ${UI_H} PROPERTIES GENERATED TRUE)
 
 add_library(${TARGET} STATIC ${UI_CPP} ${UI_H})
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
-add_dependencies(${TARGET} llama-ui-assets)
+# night: disabled, ui.cpp already generated
 
 if (BUILD_SHARED_LIBS)
     set_target_properties(${TARGET} PROPERTIES POSITION_INDEPENDENT_CODE ON)

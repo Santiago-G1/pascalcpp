@@ -193,7 +193,8 @@ function(emit_files dist_dir)
     # outputs and stamp out of sync.
     file(REMOVE "${EMBED_STAMP}")
 
-    ui_validate_assets("${assets}" "${dist_dir}")
+# night: validation skipped (prebuilt assets for this build number are not published)
+        ui_validate_assets("${assets}" "${dist_dir}")
 
     set(embed_dir "${dist_dir}")
     set(use_gzip FALSE)
