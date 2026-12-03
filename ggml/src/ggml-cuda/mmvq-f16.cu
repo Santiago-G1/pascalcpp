@@ -2984,6 +2984,10 @@ bool ggml_cuda_mmvq_f16_glu(ggml_backend_cuda_context & ctx, const ggml_tensor *
 }
 
 static bool mmvq_f16_shape_ok(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int64_t ncols) {
+    // the fp16 matvec converts the whole weight; it has no row-local SoA conversion
+    if (src0->type == GGML_TYPE_Q4_1_SOA) {
+        return false;
+    }
     // GGML_CUDA_MMVQ_F16=0 turns the fp16 path off
     static const bool enabled = [] {
         const char * s = getenv("GGML_CUDA_MMVQ_F16");

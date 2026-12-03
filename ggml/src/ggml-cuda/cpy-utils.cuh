@@ -207,6 +207,85 @@ static __device__ void cpy_blck_f32_q8_0(const char * cxi, char * cdsti) {
     quantize_f32_q8_0_block((const float *)cxi, (block_q8_0 *)cdsti);
 }
 
+static __device__ void quantize_f32_q8_0_128_block(const float * __restrict__ x, block_q8_0_128 * __restrict__ y) {
+    float amax = 0.0f;
+
+    for (int j = 0; j < QK8_0_128; j++) {
+        const float v = x[j];
+        amax = fmaxf(amax, fabsf(v));
+    }
+
+    const float d = amax / ((1 << 7) - 1);
+    const float id = d ? 1.0f/d : 0.0f;
+
+    y->d = d;
+
+    for (int j = 0; j < QK8_0_128; ++j) {
+        y->qs[j] = roundf(x[j]*id);
+    }
+}
+
+
+static __device__ __forceinline__ float q6_0_128_get(const block_q6_0_128 * __restrict__ x, const int i) {
+    const int g = i / 4;
+    const int j = i % 4;
+    const uint8_t * q = x->qs + 3*g;
+    int u;
+    if (j == 0) {
+        u = (q[0] & 0x3F);
+    } else if (j == 1) {
+        u = ((q[0] >> 6) & 0x03) | ((q[1] & 0x0F) << 2);
+    } else if (j == 2) {
+        u = ((q[1] >> 4) & 0x0F) | ((q[2] & 0x03) << 4);
+    } else {
+        u = (q[2] >> 2) & 0x3F;
+    }
+    return (float) (u - 32);
+}
+
+static __device__ void quantize_f32_q6_0_128_block(const float * __restrict__ x, block_q6_0_128 * __restrict__ y) {
+    float amax = 0.0f;
+
+    for (int j = 0; j < QK6_0_128; j++) {
+        const float v = x[j];
+        amax = fmaxf(amax, fabsf(v));
+    }
+
+    const float d = amax / 31.0f;
+    const float id = d ? 1.0f/d : 0.0f;
+
+    y->d = d;
+
+    for (int g = 0; g < QK6_0_128/4; g++) {
+        int u[4];
+        for (int l = 0; l < 4; l++) {
+            int v = (int) roundf(x[4*g + l]*id);
+            v = v < -32 ? -32 : (v > 31 ? 31 : v);
+            u[l] = v + 32;
+        }
+        y->qs[3*g + 0] = (uint8_t) (u[0]        | ((u[1] & 0x03) << 6));
+        y->qs[3*g + 1] = (uint8_t) ((u[1] >> 2) | ((u[2] & 0x0F) << 4));
+        y->qs[3*g + 2] = (uint8_t) ((u[2] >> 4) | ((u[3] & 0x3F) << 2));
+    }
+}
+
+static __device__ void cpy_blck_f32_q6_0_128(const char * cxi, char * cdsti) {
+    quantize_f32_q6_0_128_block((const float *)cxi, (block_q6_0_128 *)cdsti);
+}
+
+static __device__ void cpy_blck_q6_0_128_f32(const char * cxi, char * cdsti) {
+    const block_q6_0_128 * x = (const block_q6_0_128 *) cxi;
+    float * y = (float *) cdsti;
+    const float d = __half2float(x->d);
+    for (int i = 0; i < QK6_0_128; i++) {
+        y[i] = d*q6_0_128_get(x, i);
+    }
+}
+
+static __device__ void cpy_blck_f32_q8_0_128(const char * cxi, char * cdsti) {
+    quantize_f32_q8_0_128_block((const float *)cxi, (block_q8_0_128 *)cdsti);
+}
+
 static __device__ void cpy_blck_f32_iq4_nl(const char * cxi, char * cdsti) {
     quantize_f32_iq4_nl_block((const float *)cxi, (block_iq4_nl *)cdsti);
 }

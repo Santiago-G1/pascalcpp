@@ -16,6 +16,9 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type);
 
 to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type);
 
+// row-local Q4_1 SoA -> row-major dst, ne00 values per row
+void ggml_cuda_dequantize_q4_1_soa_rows(const void * vx, void * y, int64_t ne00, int64_t nrows, ggml_type dst_type, cudaStream_t stream);
+
 // TODO more general support for non-contiguous inputs
 
 template<typename T>

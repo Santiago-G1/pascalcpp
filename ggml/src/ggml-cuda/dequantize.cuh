@@ -107,6 +107,44 @@ static __device__ __forceinline__ void dequantize_q5_1(const void * vx, const in
     v.y = (v.y * dm.x) + dm.y;
 }
 
+static __device__ __forceinline__ float q6_0_128_get_dq(const block_q6_0_128 * __restrict__ x, const int i) {
+    const int g = i / 4;
+    const int j = i % 4;
+    const uint8_t * q = x->qs + 3*g;
+    int u;
+    if (j == 0) {
+        u = (q[0] & 0x3F);
+    } else if (j == 1) {
+        u = ((q[0] >> 6) & 0x03) | ((q[1] & 0x0F) << 2);
+    } else if (j == 2) {
+        u = ((q[1] >> 4) & 0x0F) | ((q[2] & 0x03) << 4);
+    } else {
+        u = (q[2] >> 2) & 0x3F;
+    }
+    return (float) (u - 32);
+}
+
+static __device__ __forceinline__ void dequantize_q6_0_128(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_q6_0_128 * x = (const block_q6_0_128 *) vx;
+
+    const float d = x[ib].d;
+
+    v.x = d*q6_0_128_get_dq(&x[ib], iqs + 0);
+    v.y = d*q6_0_128_get_dq(&x[ib], iqs + 1);
+}
+
+static __device__ __forceinline__ void dequantize_q8_0_128(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_q8_0_128 * x = (const block_q8_0_128 *) vx;
+
+    const float d = x[ib].d;
+
+    v.x = x[ib].qs[iqs + 0];
+    v.y = x[ib].qs[iqs + 1];
+
+    v.x *= d;
+    v.y *= d;
+}
+
 static __device__ __forceinline__ void dequantize_q8_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
     const block_q8_0 * x = (const block_q8_0 *) vx;
 
