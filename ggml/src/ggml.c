@@ -5582,8 +5582,8 @@ void ggml_flash_attn_ext_add_indexed_bias(
     a->src[6] = table;
     a->src[7] = indices;
     ggml_set_op_params_i32(a, 5, table != NULL);
-    // Night bring-up: the upstream validation assumes the newer kv-cache mask dims; the fork's
-    // hybrid iswa mask does not match them, so the strict check is skipped here.
+    // The upstream validation assumes the newer mask dimensions; this hybrid's per-head mask
+    // does not match them, so the strict check is not run.
     (void) ggml_validate_flash_attn_ext_indexed_bias;
 }
 

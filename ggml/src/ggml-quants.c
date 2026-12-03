@@ -500,7 +500,7 @@ void dequantize_row_q4_1(const block_q4_1 * GGML_RESTRICT x, float * GGML_RESTRI
     }
 }
 
-// Night: Q4_1 SoA. The tensor data is the qs plane (nb blocks x 16 B, 16 B aligned) followed by
+// Q4_1 SoA: the tensor data is the qs plane (nb blocks x 16 B, 16 B aligned) followed by
 // the dm plane (nb blocks x 4 B: the half pair d, m). nb = k / QK4_1.
 size_t quantize_q4_1_soa(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix) {
     GGML_ASSERT(n_per_row % QK4_1 == 0);

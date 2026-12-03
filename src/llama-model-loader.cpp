@@ -1442,7 +1442,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     ggml_tensor t_meta = *cur;
 
-    // Night: Q4_1 SoA storage (qs plane 16 B aligned + dm plane). The tensor keeps the same byte
+    // Q4_1 SoA storage: the qs plane (16 B aligned) and the dm plane. The tensor keeps the same byte
     // size; only the block layout changes, and the loader repacks the data below.
     if (t_meta.type == GGML_TYPE_Q4_1 && getenv("LLAMA_Q4_1_SOA") && atoi(getenv("LLAMA_Q4_1_SOA")) &&
             tn.tensor != LLM_TENSOR_TOKEN_EMBD) {
@@ -1802,7 +1802,7 @@ bool llama_model_loader::load_all_data(
 
         const bool from_mapping = use_mmap || lazy.has(cur);
 
-        // Night: the Q4_1 SoA tensors are repacked from the GGUF's interleaved blocks at load.
+        // The q4_1 SoA tensors are repacked from the interleaved blocks at load.
         if (cur->type == GGML_TYPE_Q4_1_SOA) {
             if (cur->buffer == nullptr) {
                 LLAMA_LOG_WARN("%s: tensor %s has no buffer; skipping SoA repack\n", __func__, cur->name);
