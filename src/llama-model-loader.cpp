@@ -2,6 +2,7 @@
 
 #include "ggml-alloc.h"
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "gguf.h"
 #include "llama-hparams.h"
 #include "llama.h"
@@ -1440,6 +1441,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     ggml_tensor t_meta = *cur;
+
+    // Night: Q4_1 SoA storage (qs plane 16 B aligned + dm plane). The tensor keeps the same byte
+    // size; only the block layout changes, and the loader repacks the data below.
+    if (t_meta.type == GGML_TYPE_Q4_1 && getenv("LLAMA_Q4_1_SOA") && atoi(getenv("LLAMA_Q4_1_SOA")) &&
+            tn.tensor != LLM_TENSOR_TOKEN_EMBD) {
+        t_meta.type = GGML_TYPE_Q4_1_SOA;
+    }
     if (flags & TENSOR_ALLOW_RESHAPE) {
         for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
             t_meta.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
@@ -1793,6 +1801,37 @@ bool llama_model_loader::load_all_data(
         size_t n_size = ggml_nbytes(cur);
 
         const bool from_mapping = use_mmap || lazy.has(cur);
+
+        // Night: the Q4_1 SoA tensors are repacked from the GGUF's interleaved blocks at load.
+        if (cur->type == GGML_TYPE_Q4_1_SOA) {
+            if (cur->buffer == nullptr) {
+                LLAMA_LOG_WARN("%s: tensor %s has no buffer; skipping SoA repack\n", __func__, cur->name);
+                continue;
+            }
+            std::vector<uint8_t> src(n_size);
+            if (from_mapping) {
+                const auto & mapping = mappings.at(weight->idx);
+                memcpy(src.data(), (const uint8_t *) mapping->addr() + weight->offs, n_size);
+            } else {
+                const auto & file = files.at(weight->idx);
+                file->seek(weight->offs, SEEK_SET);
+                file->read_raw(src.data(), n_size);
+            }
+            if (ggml_backend_buffer_is_meta(cur->buffer)) {
+                // the meta backend rewrites the interleaved blocks into per-device planes
+                ggml_backend_tensor_set(cur, src.data(), 0, n_size);
+            } else {
+                // single device: the whole tensor is one plane pair
+                std::vector<uint8_t> dst(n_size);
+                const size_t nb = n_size / 20;
+                for (size_t bi = 0; bi < nb; bi++) {
+                    memcpy(dst.data() + bi * 16,            src.data() + bi * 20 + 4, 16);
+                    memcpy(dst.data() + nb * 16 + bi * 4,   src.data() + bi * 20,     4);
+                }
+                ggml_backend_tensor_set(cur, dst.data(), 0, n_size);
+            }
+            continue;
+        }
 
         if (from_mapping) {
             const auto & mapping = mappings.at(weight->idx);
