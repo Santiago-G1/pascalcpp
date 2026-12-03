@@ -61,9 +61,10 @@ function(mime_from_ext name out_var)
     set(${out_var} "${m}" PARENT_SCOPE)
 endfunction()
 
-# Fail when a dist tree is present but is missing files the UI needs at
-# runtime; catches truncated/stale asset trees early with a useful message.
-function(ui_validate_assets files in_dir)
+# Report the files a dist tree is missing, so a truncated or stale tree can be
+# dropped instead of embedded. Empty when the tree is complete or absent.
+function(ui_assets_missing files in_dir out_var)
+    set(${out_var} "" PARENT_SCOPE)
     list(LENGTH files n_assets)
     if(n_assets EQUAL 0)
         return()
@@ -126,18 +127,11 @@ function(ui_validate_assets files in_dir)
     endif()
 
     if(missing)
-        set(listing "")
-        foreach(f ${files})
-            string(APPEND listing "    ${f}\n")
-        endforeach()
         set(missing_list "")
         foreach(m ${missing})
-            string(APPEND missing_list "    ${m}\n")
+            string(APPEND missing_list " ${m}")
         endforeach()
-        message(FATAL_ERROR
-            "UI: current asset files:\n${listing}"
-            "UI: missing required asset(s):\n${missing_list}"
-            "UI: hint: try cleaning your build directory: ${in_dir}")
+        set(${out_var} "${missing_list}" PARENT_SCOPE)
     endif()
 endfunction()
 
@@ -193,8 +187,17 @@ function(emit_files dist_dir)
     # outputs and stamp out of sync.
     file(REMOVE "${EMBED_STAMP}")
 
-# night: validation skipped (prebuilt assets for this build number are not published)
-        ui_validate_assets("${assets}" "${dist_dir}")
+    # This fork does not publish the asset bundle for its build number, so a fetch can
+    # leave a partial tree behind. Embedding it would ship a broken UI: check it and, if
+    # it is incomplete, drop it and embed nothing instead.
+    if(assets)
+        ui_assets_missing("${assets}" "${dist_dir}" ui_missing)
+        if(NOT "${ui_missing}" STREQUAL "")
+            message(STATUS "UI: asset tree incomplete (${ui_missing}), not embedding it")
+            file(REMOVE_RECURSE "${dist_dir}")
+            set(assets "")
+        endif()
+    endif()
 
     set(embed_dir "${dist_dir}")
     set(use_gzip FALSE)
