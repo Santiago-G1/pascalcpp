@@ -121,8 +121,9 @@ binary runs with:
 | `LLAMA_CKPT_USER_SPLIT` | `1` | off | also checkpoint at the last user message (one extra copy per short turn) |
 | `GGML_CUDA_P2P` | `1` | — | no-op on this board: cross-device copies already stage through host RAM |
 
-A dash means this tree's source does not state a default; read it where the
-variable is read. Four more knobs live in host drop-ins rather than in this
+A dash means the default lives where the variable is read — or behind the
+helper that reads it — rather than in a table; check it there before assuming
+what an unset build does. Four more knobs live in host drop-ins rather than in this
 repository because they are about the machine, not the code: `LLAMA_TRIM_VRAM=1`,
 `GGML_CUDA_POOL_TRIM_MIN_MB=64`, `GGML_CUDA_GEMM_FOLD_SASS=0` and
 `LLAMA_SPEC_NMAX_DEEP_AT=200000`.
