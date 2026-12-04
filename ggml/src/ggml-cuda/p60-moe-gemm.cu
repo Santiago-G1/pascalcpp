@@ -75,7 +75,8 @@ __global__ void __launch_bounds__(NTH, 2) moe_gemm_f16(const uint8_t * __restric
     constexpr int TPP = NTH / BN, KPT = KP / TPP; // activation loader: threads per pair, k-pairs per thread
     const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
     const uint8_t * Wexp = W + (int64_t) jb.expert * exp_bytes;
-    constexpr int SBB = TYPE == GGML_TYPE_Q4_K ? 144 : TYPE == GGML_TYPE_Q5_K ? 176 : 210, QS = TYPE == GGML_TYPE_Q4_K ? 16 : 48;
+    constexpr int SBB = TYPE == GGML_TYPE_Q4_K ? 144 : TYPE == GGML_TYPE_Q5_K ? 176 : TYPE == GGML_TYPE_Q6_K ? 210 : 136;
+    constexpr int QS  = TYPE == GGML_TYPE_Q4_K ? 16 : 48;
 
     float acc[RPT][PPT];
 #pragma unroll
@@ -89,7 +90,34 @@ __global__ void __launch_bounds__(NTH, 2) moe_gemm_f16(const uint8_t * __restric
     for (int k0 = 0; k0 < K; k0 += BK) {
 #pragma unroll
         for (int rr = 0; rr < BMT / 64; rr++) {
-            if constexpr (TYPE == GGML_TYPE_Q6_K) {
+            if constexpr (TYPE == GGML_TYPE_IQ4_XS) {
+                // IQ4_XS: 136 B superblock (256 values), 8 sub-blocks of 32 with a 6-bit scale.
+                // A 64-wide step is 2 sub-blocks; each thread's 8-byte load is half a sub-block:
+                // low nibbles are K 0..7 and high nibbles K 16..23 of that half.
+                const int j  = (k0 % 256) / 64;
+                const int sb = 2 * j + (lp >> 1);
+                const uint8_t * blk = Wexp + (int64_t) (m0 + lr + 64 * rr) * row_bytes + (k0 / 256) * SBB;
+                const float d = __half2float(*(const half *) blk);
+                const uint16_t sh = *(const uint16_t *) (blk + 2);
+                const int sc = ((blk[4 + (sb >> 1)] >> (4 * (sb & 1))) & 0xF) |
+                               (((sh >> (2 * sb)) & 0x3) << 4);
+                const float ds = d * (float) (sc - 32);
+                const uint2 q8 = *(const uint2 *) (blk + 8 + 16 * sb + 8 * (lp & 1));
+                const uint8_t * qb = (const uint8_t *) &q8;
+                float lo[8], hi[8];
+    #pragma unroll
+                for (int e = 0; e < 8; e++) {
+                    lo[e] = ds * kvalues_iq4nl[qb[e] & 0xF];
+                    hi[e] = ds * kvalues_iq4nl[qb[e] >> 4];
+                }
+                const int klo = 32 * (lp >> 1) + 8 * (lp & 1);
+                const int khi = klo + 16;
+    #pragma unroll
+                for (int e = 0; e < 8; e += 2) {
+                    AP[(klo + e) / 2][lr + 64 * rr] = __floats2half2_rn(lo[e], lo[e + 1]);
+                    AP[(khi + e) / 2][lr + 64 * rr] = __floats2half2_rn(hi[e], hi[e + 1]);
+                }
+            } else if constexpr (TYPE == GGML_TYPE_Q6_K) {
                 // 210 B superblocks (2 B aligned): step j covers y[64 j ..]: half n = j / 2, upper nibbles / qh bits 4-7
                 // for odd j; first 32 weights from ql[64 n + l], the next 32 from ql[64 n + 32 + l], l = 8 lp + e
                 const int sb = k0 / 256, j = (k0 % 256) / 64, n = j >> 1, odd = j & 1;
@@ -324,13 +352,13 @@ bool ggml_cuda_p60_moe_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor *
     const int64_t n_used = ids->ne[0], n_tokens = ids->ne[1];
     // M == 0 / K == 0: a device without a slice of the experts under -sm tensor, left to MMQ
     if (M == 0 || K == 0 ||
-            (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K && src0->type != GGML_TYPE_IQ4_XS) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
             ids->type != GGML_TYPE_I32 || K % 256 != 0 || M % BM != 0 || n_experts > 1024 || src0->ne[3] != 1 ||
             src1->ne[0] != K || src1->ne[3] != 1 || dst->ne[3] != 1 || src1->nb[0] != sizeof(float) || src1->nb[1] % 8 != 0 ||
             (src1->ne[1] != 1 && src1->ne[1] != n_used) || src1->ne[2] != n_tokens || src1->nb[2] % src1->nb[1] != 0 ||
             dst->ne[0] != M || dst->ne[1] != n_used || dst->ne[2] != n_tokens || dst->nb[0] != sizeof(float) ||
             dst->nb[2] != dst->nb[1] * n_used || dst->nb[1] % 16 != 0 || ((uintptr_t) dst->data) % 16 != 0 ||
-            src0->nb[1] != (size_t) K / 256 * (src0->type == GGML_TYPE_Q4_K ? 144 : src0->type == GGML_TYPE_Q5_K ? 176 : 210) ||
+            src0->nb[1] != (size_t) K / 256 * (src0->type == GGML_TYPE_Q4_K ? 144 : src0->type == GGML_TYPE_Q5_K ? 176 : src0->type == GGML_TYPE_Q6_K ? 210 : 136) ||
             src0->nb[2] != src0->nb[1] * M ||
             ids->nb[0] != sizeof(int32_t)) {
         return false;
@@ -346,7 +374,7 @@ bool ggml_cuda_p60_moe_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor *
     static const int small_np  = getenv("GGML_CUDA_P60_MOE_SMALL_NP")  ? atoi(getenv("GGML_CUDA_P60_MOE_SMALL_NP"))  : 8;
     static const int small_avg = getenv("GGML_CUDA_P60_MOE_SMALL_AVG") ? atoi(getenv("GGML_CUDA_P60_MOE_SMALL_AVG")) : 24;
     const int small_lim = src0->type == GGML_TYPE_Q4_K ? small_avg : small_avg / 2;
-    const bool small = small_on && avg < small_lim && M % NTH_S == 0 && src0->type != GGML_TYPE_Q6_K &&
+    const bool small = small_on && avg < small_lim && M % NTH_S == 0 && src0->type != GGML_TYPE_Q6_K && src0->type != GGML_TYPE_IQ4_XS &&
         (small_np == 4 || small_np == 8 || small_np == 16);
     const int bn = small ? small_np : avg >= 40 ? 64 : avg >= 12 ? 32 : 16;
 
@@ -385,9 +413,9 @@ bool ggml_cuda_p60_moe_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor *
     const dim3 grid(max_jobs, M / bmt);
     using kfn = void (*)(const uint8_t *, int64_t, int64_t, int, const half2 *, const moe_job *, const int *, const int32_t *, char *, int64_t);
 #define P60_MOE_GEMM_K(TYPE) { moe_gemm_f16<TYPE, 64, 128>, moe_gemm_f16<TYPE, 64, 64>, moe_gemm_f16<TYPE, 32, 64>, moe_gemm_f16<TYPE, 16, 64> }
-    static const kfn kern[3][4] = { P60_MOE_GEMM_K(GGML_TYPE_Q4_K), P60_MOE_GEMM_K(GGML_TYPE_Q5_K), P60_MOE_GEMM_K(GGML_TYPE_Q6_K) };
+    static const kfn kern[4][4] = { P60_MOE_GEMM_K(GGML_TYPE_Q4_K), P60_MOE_GEMM_K(GGML_TYPE_Q5_K), P60_MOE_GEMM_K(GGML_TYPE_Q6_K), P60_MOE_GEMM_K(GGML_TYPE_IQ4_XS) };
 #undef P60_MOE_GEMM_K
-    const int ti = src0->type == GGML_TYPE_Q4_K ? 0 : src0->type == GGML_TYPE_Q5_K ? 1 : 2;
+    const int ti = src0->type == GGML_TYPE_Q4_K ? 0 : src0->type == GGML_TYPE_Q5_K ? 1 : src0->type == GGML_TYPE_Q6_K ? 2 : 3;
     kern[ti][bn == 64 ? (bmt == 128 ? 0 : 1) : bn == 32 ? 2 : 3]<<<grid, NTH, 0, stream>>>((const uint8_t *) src0->data, src0->nb[1], src0->nb[2], (int) K,
         xs.get(), jobs.get(), njobs.get(), ids_dst.get(), (char *) dst->data, dst->nb[1]);
     CUDA_CHECK(cudaGetLastError());
