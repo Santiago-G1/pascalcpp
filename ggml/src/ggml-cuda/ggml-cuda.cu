@@ -2590,6 +2590,63 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     return use_mul_mat_vec_f;
 }
 
+// MUL_MAT -> UNARY(SIGMOID) where the sigmoid consumes the matvec output directly: the shared-expert
+// gate of qwen4exp. The epilogue applies the unfused kernel's expression to the same value.
+static bool ggml_cuda_should_fuse_mul_mat_sigmoid(const ggml_tensor * node, const ggml_tensor * unary) {
+    if (node->op != GGML_OP_MUL_MAT || unary->op != GGML_OP_UNARY || unary->src[0] != node) {
+        return false;
+    }
+    if (ggml_get_unary_op(unary) != GGML_UNARY_OP_SIGMOID) {
+        return false;
+    }
+    // f32 weights only: the F16/BF16 MMVF paths pick their accumulator from the node that owns the
+    // output, so moving the dst to the sigmoid could change the rounding
+    if (node->type != GGML_TYPE_F32 || unary->type != GGML_TYPE_F32 || node->src[0]->type != GGML_TYPE_F32 ||
+            node->src[1]->type != GGML_TYPE_F32) {
+        return false;
+    }
+    // one output value per row: the fused write-back applies the epilogue to exactly one value
+    if (node->ne[1] != 1) {
+        return false;
+    }
+    // only when the unfused run would take the MMVF kernel, otherwise the numbers would differ
+    const ggml_tensor * src0 = node->src[0];
+    if (src0->buffer == nullptr || ggml_cuda_op_mul_mat_use_fwht(node)) {
+        return false;
+    }
+    if (ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+            ggml_nbytes(src0) != ggml_backend_buft_get_alloc_size(src0->buffer->buft, src0) && src0->view_src) {
+        return false;
+    }
+    return ggml_cuda_should_fuse_mul_mat_vec_f(node);
+}
+
+// MUL by a scalar -> ADD: ffn_out = moe_out + ffn_shexp * sigmoid(gate), the shared-expert gate of
+// qwen4exp. Both roundings stay explicit (__fmul_rn + __fadd_rn), so it is bit-identical.
+static bool ggml_cuda_should_fuse_mul_scalar_add(const ggml_tensor * mul, const ggml_tensor * add) {
+    if (mul->op != GGML_OP_MUL || add->op != GGML_OP_ADD || (add->src[0] != mul && add->src[1] != mul)) {
+        return false;
+    }
+    if (mul->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 || add->ne[1] != 1) {
+        return false;
+    }
+
+    // one operand of the MUL is a single element (the gate), the other has the ADD's shape
+    const ggml_tensor * s = ggml_nelements(mul->src[0]) == 1 ? mul->src[0] : mul->src[1];
+    const ggml_tensor * b = s == mul->src[0] ? mul->src[1] : mul->src[0];
+    const ggml_tensor * a = add->src[0] == mul ? add->src[1] : add->src[0];
+
+    if (ggml_nelements(s) != 1 || s->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32) {
+        return false;
+    }
+    // the unfused run takes the flat bin-bcast kernels only for matching, dense operands
+    if (!ggml_are_same_shape(b, add) || !ggml_are_same_shape(a, add) ||
+            !ggml_is_contiguous(a) || !ggml_is_contiguous(b) || !ggml_is_contiguous(s) || !ggml_is_contiguous(add)) {
+        return false;
+    }
+    return ggml_nelements(add) <= (int64_t) uint32_t(-1);
+}
+
 static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
@@ -4875,6 +4932,42 @@ static bool ggml_cuda_match_moe_weighted_reduction(
 }
 
 
+// MUL by a scalar -> ADD is a 1:1 elementwise chain: the output may alias an operand of the same shape,
+// since every thread reads then writes the same index. The 1-element scalar may not alias.
+static bool ggml_cuda_check_mul_add_ranges(const ggml_cgraph * cgraph, int node_idx, const ggml_tensor * s) {
+    const ggml_tensor * add = cgraph->nodes[node_idx + 1];
+
+    auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+        if (a->data == nullptr || b->data == nullptr || a->buffer == nullptr || b->buffer == nullptr) {
+            return false;
+        }
+        const int64_t a_start = (int64_t) a->data;
+        const int64_t a_end   = a_start + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
+        const int64_t b_start = (int64_t) b->data;
+        const int64_t b_end   = b_start + ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
+        return (b_start <= a_start && a_start < b_end) || (a_start <= b_start && b_start < a_end);
+    };
+
+    if (overlaps(add, s)) {
+        return false;
+    }
+
+    for (int j = node_idx; j <= node_idx + 1; ++j) {
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            const ggml_tensor * src = cgraph->nodes[j]->src[i];
+            if (src == nullptr || src == s || src->op == GGML_OP_NONE || !overlaps(add, src)) {
+                continue;
+            }
+            // only an exact alias of a same-shape operand keeps the per-index mapping
+            if (src->data != add->data || !ggml_are_same_shape(src, add) || ggml_nbytes(src) != ggml_nbytes(add)) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
                                int                                       node_idx,
                                std::initializer_list<enum ggml_op>       ops,
@@ -5113,6 +5206,30 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         }
 
         return true;
+    }
+
+    // MUL_MAT -> UNARY(SIGMOID): the shared-expert gate, one kernel instead of two
+    if (ops.size() == 2 && ops.begin()[0] == GGML_OP_MUL_MAT && ops.begin()[1] == GGML_OP_UNARY
+     && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_SIGMOID) {
+        if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 1 })) {
+            return false;
+        }
+        // the fused kernel reads the matvec inputs and writes the sigmoid output, so those may not overlap
+        int out_nodes[] = { node_idx + 1 };
+        return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int) ops.size(), out_nodes, 1) &&
+            ggml_cuda_should_fuse_mul_mat_sigmoid(cgraph->nodes[node_idx], cgraph->nodes[node_idx + 1]);
+    }
+
+    // MUL (broadcast scalar) -> ADD: the shared-expert gate, one kernel instead of two
+    if (ops.size() == 2 && ops.begin()[0] == GGML_OP_MUL && ops.begin()[1] == GGML_OP_ADD) {
+        if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 1 })) {
+            return false;
+        }
+        const ggml_tensor * add = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * mul = cgraph->nodes[node_idx];
+        const ggml_tensor * s   = ggml_nelements(mul->src[0]) == 1 ? mul->src[0] : mul->src[1];
+        return ggml_cuda_check_mul_add_ranges(cgraph, node_idx, s) &&
+            ggml_cuda_should_fuse_mul_scalar_add(mul, add);
     }
 
     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_SQR
@@ -6387,6 +6504,18 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
         ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        return 1;
+    }
+
+    // MUL_MAT -> UNARY(SIGMOID): the shared-expert gate; the sigmoid becomes the matvec epilogue
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_UNARY }, { GGML_UNARY_OP_SIGMOID })) {
+        ggml_cuda_mul_mat_vec_f(*cuda_ctx, node->src[0], node->src[1], node->src[2], cgraph->nodes[i + 1], nullptr, true);
+        return 1;
+    }
+
+    // MUL (broadcast scalar) -> ADD: the shared-expert gate; the multiply becomes the add epilogue
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_MUL, GGML_OP_ADD }, {})) {
+        ggml_cuda_op_mul_scalar_add(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
     }
 

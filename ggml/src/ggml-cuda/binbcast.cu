@@ -521,6 +521,43 @@ void ggml_cuda_op_div(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_div>>(dst->src[0], dst->src[1], dst, dst->src[0]->data, dst->src[1]->data, dst->data, ctx.stream());
 }
 
+/* fused MUL by a scalar -> ADD: dst = other + x * gate[0]. The roundings are explicit (__fmul_rn then
+   __fadd_rn) because a + x*scale would contract into one FFMA, which is not bit-identical. */
+
+static __global__ void k_mul_scalar_add_flat(const float * a, const float * b, const float * s, float * dst, const uint32_t ne) {
+    ggml_cuda_pdl_lc();
+    const uint32_t i = blockDim.x*blockIdx.x + threadIdx.x;
+
+    ggml_cuda_pdl_sync();
+    if (i >= ne) {
+        return;
+    }
+
+    dst[i] = __fadd_rn(a[i], __fmul_rn(b[i], s[0]));
+}
+
+void ggml_cuda_op_mul_scalar_add(ggml_backend_cuda_context & ctx, ggml_tensor * mul_node, ggml_tensor * add_node) {
+    GGML_ASSERT(mul_node->op == GGML_OP_MUL && add_node->op == GGML_OP_ADD);
+    GGML_ASSERT(mul_node->type == GGML_TYPE_F32 && add_node->type == GGML_TYPE_F32);
+
+    const ggml_tensor * a = add_node->src[0] == mul_node ? add_node->src[1] : add_node->src[0];
+    const ggml_tensor * s = ggml_nelements(mul_node->src[0]) == 1 ? mul_node->src[0] : mul_node->src[1];
+    const ggml_tensor * b = s == mul_node->src[0] ? mul_node->src[1] : mul_node->src[0];
+
+    GGML_ASSERT(a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && s->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_nelements(s) == 1);
+    GGML_ASSERT(ggml_are_same_shape(a, add_node) && ggml_are_same_shape(b, add_node));
+    GGML_ASSERT(ggml_is_contiguous(a) && ggml_is_contiguous(b) && ggml_is_contiguous(add_node) && ggml_is_contiguous(s));
+
+    const uint32_t ne         = (uint32_t) ggml_nelements(add_node);
+    const int      block_size = 256;
+    const ggml_cuda_kernel_launch_params launch_params =
+        ggml_cuda_kernel_launch_params((dim3) ((ne + block_size - 1) / block_size), block_size, 0, ctx.stream());
+
+    ggml_cuda_kernel_launch(k_mul_scalar_add_flat, launch_params,
+        (const float *) a->data, (const float *) b->data, (const float *) s->data, (float *) add_node->data, ne);
+}
+
 template <float (*op)(const float, const float), int n_fuse>
 static void ggml_cuda_op_fused_binbcast_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     cudaStream_t stream = ctx.stream();
