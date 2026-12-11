@@ -1403,6 +1403,11 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
+// q8_1 destination planted by a fused RMS_NORM->MUL producer and consumed by the decode matvec
+// that follows it (defined in ggml-cuda.cu). thread_local: a graph is built by one host thread.
+void ggml_cuda_q8_1_pending_set(block_q8_1 * yq);
+block_q8_1 * ggml_cuda_q8_1_pending_take();
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;

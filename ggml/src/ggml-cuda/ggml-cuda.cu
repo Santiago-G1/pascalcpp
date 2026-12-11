@@ -82,6 +82,20 @@
 #include "ggml.h"
 #include "ggml-qsa.h"
 
+// q8_1 destination planted by a fused RMS_NORM->MUL producer, taken by that same fused op. It is
+// only live for the few host instructions between the two, so a plain thread_local is enough.
+static thread_local block_q8_1 * g_q8_1_pending = nullptr;
+
+void ggml_cuda_q8_1_pending_set(block_q8_1 * yq) {
+    g_q8_1_pending = yq;
+}
+
+block_q8_1 * ggml_cuda_q8_1_pending_take() {
+    block_q8_1 * yq = g_q8_1_pending;
+    g_q8_1_pending = nullptr;
+    return yq;
+}
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -6281,7 +6295,38 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
-        ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        ggml_tensor * mul = cgraph->nodes[i + 1];
+        // A decode matvec of a quantized weight consumes this MUL: quantize the normed output in the
+        // norm kernel's epilogue and plant the mmvq q8_1 cache, so that matvec skips its quantize launch.
+        if (node->op == GGML_OP_RMS_NORM) {
+            const int64_t ncols = node->ne[0];
+            if (mul->src[0] == node && mul->type == GGML_TYPE_F32 &&
+                    ncols > 1024 && ncols <= 8*1024 && ncols % MATRIX_ROW_PADDING == 0) {
+                const int n = cgraph->n_nodes;
+                int j = i + 2;
+                while (j < n && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+                    ++j;
+                }
+                if (j < n && cgraph->nodes[j]->op == GGML_OP_MUL_MAT && cgraph->nodes[j]->ne[1] == 1) {
+                    const ggml_tensor * mm      = cgraph->nodes[j];
+                    const ggml_tensor * mm_src1 = mm->src[1];
+                    while (mm_src1 != nullptr && mm_src1->view_src != nullptr) {
+                        mm_src1 = mm_src1->view_src;
+                    }
+                    const int64_t ne10        = mm->src[1]->ne[0];
+                    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+                    const int64_t blocks_norm = node->ne[1]*node->ne[2]*node->ne[3]*(ncols/QK8_1);
+                    const int64_t blocks_mm   = mm->src[1]->ne[1]*mm->src[1]->ne[2]*mm->src[1]->ne[3]*(ne10_padded/QK8_1);
+                    if (mm_src1 == mul && ggml_is_quantized(mm->src[0]->type) && mm->src[0]->ne[0] == ne10 &&
+                            ne10 == ne10_padded && blocks_norm == blocks_mm) {
+                        if (block_q8_1 * yq = ggml_cuda_mmvq_q8_1_prepare(*cuda_ctx, mm->src[0], mm->src[1])) {
+                            ggml_cuda_q8_1_pending_set(yq);
+                        }
+                    }
+                }
+            }
+        }
+        ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, mul);
         return 1;
     }
 
@@ -7010,6 +7055,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     // Node pointers are reused across evaluations with fresh data, so the cached quantized
     // activation is only valid within a single graph evaluation.
     cuda_ctx->mmvq_q8_1_invalidate();
+    ggml_cuda_q8_1_pending_set(nullptr);
     ggml_cuda_mmvq_f16_invalidate(*cuda_ctx);
     ggml_cuda_conv_decode_pending().clear();
     ggml_cuda_gdn_gather_reset();

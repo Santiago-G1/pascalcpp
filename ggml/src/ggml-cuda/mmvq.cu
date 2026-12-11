@@ -2074,6 +2074,36 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
+// Quantize the activation inside its producer (RMS_NORM -> MUL) and prime the mmvq cache, so the
+// matvec skips its own quantize_q8_1 launch. The caller writes every block this size covers.
+block_q8_1 * ggml_cuda_mmvq_q8_1_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1) {
+    if (src1->ne[1] != 1 || src1->type != GGML_TYPE_F32) {
+        return nullptr;
+    }
+    const int64_t ne10        = src1->ne[0];
+    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    const size_t  q8_1_bytes  = src1->ne[3]*src1->ne[2] * ne10_padded * sizeof(block_q8_1)/QK8_1;
+
+    const int dev = ggml_cuda_get_device();
+    if (ctx.mmvq_q8_1_cap[dev] < q8_1_bytes) {
+        if (ctx.mmvq_q8_1_ptr[dev] != nullptr) {
+            CUDA_CHECK(cudaFree(ctx.mmvq_q8_1_ptr[dev]));
+            ctx.mmvq_q8_1_ptr[dev] = nullptr;
+        }
+        // +16: the Pascal staging reads whole 16-byte units past the last block (see the quantize path)
+        CUDA_CHECK(cudaMalloc(&ctx.mmvq_q8_1_ptr[dev], q8_1_bytes + 16));
+        ctx.mmvq_q8_1_cap[dev] = q8_1_bytes;
+        ctx.mmvq_q8_1_epoch++;
+    }
+
+    ctx.mmvq_q8_1_src1[dev] = src1;
+    ctx.mmvq_q8_1_data[dev] = src1->data;
+    ctx.mmvq_q8_1_type[dev] = src0->type;
+    ctx.mmvq_q8_1_need[dev] = q8_1_bytes;
+
+    return (block_q8_1 *) ctx.mmvq_q8_1_ptr[dev];
+}
+
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
