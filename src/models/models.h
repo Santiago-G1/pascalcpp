@@ -2900,6 +2900,16 @@ struct llama_model_qwen4exp : public llama_model_base {
                           float   kq_scale,
                             int   il);
 
+        // QSA gather path (LLAMA_QSA_GATHER=1): build_qsa_sel leaves the selected cells of each query chunk with
+        // their additive mask, build_attn_qsa gathers those cells and attends over just them
+        struct qsa_gchunk {
+            ggml_tensor * gidx;  // I32 [n_gpad, nt]
+            ggml_tensor * gmask; // F16 [n_gpad, 1, 1, nt]
+            int64_t       t0;
+            int64_t       nt;
+        };
+        std::vector<qsa_gchunk> qsa_g;
+
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
 

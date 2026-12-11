@@ -1,3 +1,4 @@
+#include "ggml-qsa.h"
 #include "models.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
@@ -877,6 +878,45 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // flash attention requires an f16 mask
     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
+    // gather path: each query attends only to its own selected cells, gathered from the cache as stored, in chunks
+    // of LLAMA_QSA_GCHUNK queries. Masked cells contribute exp(-inf) = 0 either way, so the sums match the masked path.
+    static const bool qsa_gather = [] { const char * e = getenv("LLAMA_QSA_GATHER"); return e && atoi(e) != 0; }();   // 0: the masked path
+    static const int64_t gchunk = [] { const char * e = getenv("LLAMA_QSA_GCHUNK"); return e && atoll(e) > 0 ? (int64_t) atoll(e) : (int64_t) 128; }();
+    const int64_t n_sel_all = kpool*n_top_pool + inp_kpool->tail_idxs->ne[0];
+    const int64_t n_gpad    = GGML_PAD(n_sel_all, 256);
+    static const bool gather_always = [] { const char * e = getenv("LLAMA_QSA_GATHER_ALWAYS"); return e && atoi(e) != 0; }();   // test: also when the selection is every cell
+    // gather only pays off once the cache is long: it trades K/V reuse across queries for far fewer keys
+    static const int64_t gather_min_kv = [] { const char * e = getenv("LLAMA_QSA_GATHER_MIN_KV"); return e ? atoll(e) : (int64_t) 0; }();
+    // decode only: prefill (and the MTP verify) reuses K/V across queries in the dense fa_fold
+    if (qsa_gather && n_tokens == 1 && (inp_kpool->n_kv > std::max<int64_t>(n_gpad, gather_min_kv) || gather_always)) {
+        const int64_t n_kv = inp_kpool->n_kv;
+        GGML_ASSERT(qsa_g.empty());
+        for (int64_t t0 = 0; t0 < n_tokens; t0 += gchunk) {
+            const int64_t nt = std::min(gchunk, n_tokens - t0);
+            ggml_tensor * sc = score;
+            ggml_tensor * tk = top_k;
+            if (nt != n_tokens) {
+                ggml_tensor * qc = ggml_view_3d(ctx0, q, idx_dim, n_idx_h, nt, q->nb[1], q->nb[2], t0*q->nb[2]);
+                ggml_tensor * wc = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, nt), 1.0f/sqrtf((float) idx_dim));
+                ggml_tensor * pm = ggml_view_2d(ctx0, inp_kpool->pool_mask, inp_kpool->pool_mask->ne[0], nt, inp_kpool->pool_mask->nb[1],
+                                                t0*inp_kpool->pool_mask->nb[1]);
+                sc = ggml_lightning_indexer(ctx0, qc, pooled, wc, pm); // [n_pool, nt]
+                res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, sc, il});
+                cb(sc, "indexer_score", il);
+                tk = ggml_top_k(ctx0, sc, n_top_pool);
+            }
+            // one fused op per output builds the indices and the mask (the same values as the unfused graph)
+            ggml_tensor * tlv = ggml_view_2d(ctx0, inp_kpool->tail_idxs, inp_kpool->tail_idxs->ne[0], nt,
+                                             inp_kpool->tail_idxs->nb[1], t0*inp_kpool->tail_idxs->nb[1]);
+            ggml_tensor * gi = ggml_qsa_gather_sel(ctx0, tk, sc, inp_kpool->pool_idxs, tlv, (int) n_kv, (int) n_gpad, 0, GGML_TYPE_I32);
+            ggml_tensor * gm = ggml_qsa_gather_sel(ctx0, tk, sc, inp_kpool->pool_idxs, tlv, (int) n_kv, (int) n_gpad, 1, type_mask);
+            cb(gi, "qsa_gather_idx", il);
+            cb(gm, "qsa_gather_mask", il);
+            qsa_g.push_back({gi, gm, t0, nt});
+        }
+        return nullptr;
+    }
+
     // keep the cells of the live picked pools and the tail, -inf elsewhere
     // all retained cells are in the token's sequence, so the kq_mask is not needed
     if (cparams.fused_top_k_mask) {
@@ -973,26 +1013,73 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
     const auto * mctx_cur = inp->mctx;
 
-    // store to KV cache
+    // store to KV cache (the gather path reads the stored rows through these results, so it depends on the store)
+    ggml_tensor * k_set = nullptr;
+    ggml_tensor * v_set = nullptr;
     {
         const auto & k_idxs = inp->get_k_idxs();
         const auto & v_idxs = inp->get_v_idxs();
 
-        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
-        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+        k_set = mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il);
+        v_set = mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il);
+        ggml_build_forward_expand(gf, k_set);
+        ggml_build_forward_expand(gf, v_set);
     }
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
-    // the selection replaces the kq_mask: split it into the streams of the K view
-    const int64_t n_stream = k->ne[3];
-    GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
-    sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
-    cb(sel, "kq_mask_qsa", il);
+    ggml_tensor * cur = nullptr;
+    if (!qsa_g.empty()) {
+        // gather path (build_qsa_sel): per query, its selected cells of K and V, then attention over just them, one FA stream
+        // per query. A quantized cache is gathered as stored (the same blocks reach the same attention kernels).
+        GGML_ASSERT(k->ne[3] == 1 && k_set->ne[0] == k->ne[0]*k->ne[1] && v_set->ne[0] == v->ne[0]*v->ne[1]);
+        ggml_tensor * k2 = ggml_view_2d(ctx0, k_set, k_set->ne[0], k->ne[2], k_set->nb[1], 0);
+        ggml_tensor * v2 = ggml_view_2d(ctx0, v_set, v_set->ne[0], v->ne[2], v_set->nb[1], 0);
+        std::vector<ggml_tensor *> outs;
+        for (const auto & ch : qsa_g) {
+            const int64_t n_g = ch.gidx->ne[0];
+            ggml_tensor * gi = ggml_reshape_1d(ctx0, ch.gidx, n_g*ch.nt);
+            auto gather = [&](ggml_tensor * t2, ggml_tensor * t) {
+                ggml_tensor * g = ggml_is_quantized(t->type) ? ggml_get_rows_raw(ctx0, t2, gi) :
+                                                               ggml_cast(ctx0, ggml_get_rows(ctx0, t2, gi), t->type);
+                return ggml_reshape_4d(ctx0, g, t->ne[0], t->ne[1], n_g, ch.nt);
+            };
+            ggml_tensor * kg = gather(k2, k);
+            ggml_tensor * vg = gather(v2, v);
+            cb(kg, "qsa_k_gathered", il);
+            ggml_tensor * qc = ch.nt == q->ne[2] ? q : ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], ch.nt, q->nb[1], q->nb[2], ch.t0*q->nb[2]);
+            ggml_tensor * oc = build_attn_mha(qc, kg, vg, nullptr, ch.gmask, nullptr, nullptr, nullptr, 0, kq_scale, il);
+            if (qsa_g.size() > 1) {
+                oc = ggml_cont(ctx0, oc);
+                ggml_build_forward_expand(gf, oc);
+            }
+            outs.push_back(oc);
+        }
+        // join the chunks pairwise: appending each to a running result re-copied all earlier ones (quadratic),
+        // concat copies each once and the result is the same
+        while (outs.size() > 1) {
+            std::vector<ggml_tensor *> next;
+            for (size_t i = 0; i + 1 < outs.size(); i += 2) {
+                next.push_back(ggml_concat(ctx0, outs[i], outs[i + 1], 1));
+            }
+            if (outs.size() % 2) {
+                next.push_back(outs.back());
+            }
+            outs.swap(next);
+        }
+        cur = outs.front();
+        qsa_g.clear();
+    } else {
+        // the selection replaces the kq_mask: split it into the streams of the K view
+        const int64_t n_stream = k->ne[3];
+        GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+        cb(sel, "kq_mask_qsa", il);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, sel, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+        cur = build_attn_mha(q, k, v, nullptr, sel, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+    }
     cb(cur, "kqv_out", il);
 
     // the rotation is its own inverse, so undo it on the value side of the output
@@ -1059,7 +1146,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
-    if (sel) {
+    if (sel || !qsa_g.empty()) {
         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, inp_kpool->n_sel, kq_scale, il);
     } else {
         cur = build_attn(inp,

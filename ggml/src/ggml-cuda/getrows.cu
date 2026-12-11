@@ -539,6 +539,42 @@ void get_rows_cuda(
     }
 }
 
+// ggml_get_rows_raw: whole quantized rows copied as they are, in units of T (4 bytes when the rows and strides
+// allow, else 2, since every block type is 2-byte aligned). One warp per row, 8 rows per block.
+template <typename T>
+static __global__ void k_get_rows_raw(
+        const char * __restrict__ src0, const int32_t * __restrict__ src1, char * __restrict__ dst, const int64_t row_units,
+        const int64_t ne10, const int64_t ne11, const int64_t n_rows, const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t nb10, const size_t nb11, const size_t nb12, const size_t nb1, const size_t nb2, const size_t nb3) {
+    const int64_t r = (int64_t) blockIdx.x*8 + threadIdx.y;
+    if (r >= n_rows) {
+        return;
+    }
+    const int64_t i10 = r % ne10;
+    const int64_t i11 = (r / ne10) % ne11;
+    const int64_t i12 = r / (ne10*ne11);
+    const int32_t i01 = *(const int32_t *) ((const char *) src1 + i10*nb10 + i11*nb11 + i12*nb12);
+    const T * s = (const T *) (src0 + i01*nb01 + i11*nb02 + i12*nb03);
+    T       * d = (T       *) (dst  + i10*nb1  + i11*nb2  + i12*nb3);
+    for (int64_t j = threadIdx.x; j < row_units; j += 32) {
+        d[j] = s[j];
+    }
+}
+
+// the same copy for a 1-D index list over 16-byte-aligned rows: a thread per 16-byte unit, 32-bit index math.
+// GGML_CUDA_GETROWS_RAW16=0 selects the warp-per-row kernel instead.
+static __global__ void k_get_rows_raw16(const char * __restrict__ src0, const int32_t * __restrict__ src1, char * __restrict__ dst,
+        const int units, const int n_units, const int64_t nb01, const int64_t nb1) {
+    const int g = blockIdx.x*blockDim.x + threadIdx.x;
+    if (g >= n_units) {
+        return;
+    }
+    const int r = g / units, u = g - r*units;
+    const int32_t i01 = __ldg(src1 + r);
+    const uint4 v = __ldg((const uint4 *) (src0 + (int64_t) i01*nb01) + u);
+    *((uint4 *) (dst + (int64_t) r*nb1) + u) = v;
+}
+
 void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -549,6 +585,31 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     GGML_ASSERT(src1->type == GGML_TYPE_I32);
     GGML_ASSERT(ne13 == 1);
+
+    if (ggml_is_quantized(src0->type) && dst->type == src0->type) {
+        const size_t row_bytes = ggml_row_size(src0->type, ne00);
+        GGML_ASSERT(row_bytes % 2 == 0 && nb01 % 2 == 0 && nb1 % 2 == 0);
+        const int64_t n_rows = ne10*ne11*ne12;
+        const dim3 grid((unsigned) ((n_rows + 7)/8), 1, 1), block(32, 8, 1);
+        static const bool raw16_on = [] { const char * e = getenv("GGML_CUDA_GETROWS_RAW16"); return !e || atoi(e) != 0; }();
+        if (raw16_on && ne11 == 1 && ne12 == 1 && nb10 == sizeof(int32_t) && row_bytes % 16 == 0 && nb01 % 16 == 0 && nb1 % 16 == 0 &&
+                (uintptr_t) src0->data % 16 == 0 && (uintptr_t) dst->data % 16 == 0 && (int64_t) ne10*(int64_t) (row_bytes/16) < INT32_MAX) {
+            const int units = (int) (row_bytes/16), n_units = (int) (ne10*units);
+            k_get_rows_raw16<<<(n_units + 255)/256, 256, 0, stream>>>((const char *) src0->data, (const int32_t *) src1->data, (char *) dst->data,
+                units, n_units, (int64_t) nb01, (int64_t) nb1);
+            return;
+        }
+        const bool w4 = row_bytes % 4 == 0 && nb01 % 4 == 0 && nb02 % 4 == 0 && nb03 % 4 == 0 && nb1 % 4 == 0 && nb2 % 4 == 0 &&
+                        nb3 % 4 == 0 && (uintptr_t) src0->data % 4 == 0 && (uintptr_t) dst->data % 4 == 0;
+        if (w4) {
+            k_get_rows_raw<uint32_t><<<grid, block, 0, stream>>>((const char *) src0->data, (const int32_t *) src1->data, (char *) dst->data,
+                (int64_t) (row_bytes / 4), ne10, ne11, n_rows, nb01, nb02, nb03, nb10, nb11, nb12, nb1, nb2, nb3);
+        } else {
+            k_get_rows_raw<uint16_t><<<grid, block, 0, stream>>>((const char *) src0->data, (const int32_t *) src1->data, (char *) dst->data,
+                (int64_t) (row_bytes / 2), ne10, ne11, n_rows, nb01, nb02, nb03, nb10, nb11, nb12, nb1, nb2, nb3);
+        }
+        return;
+    }
 
     GGML_ASSERT(src0->nb[0] == ggml_type_size(src0->type));
     GGML_ASSERT(src1->nb[0] == ggml_type_size(src1->type));
