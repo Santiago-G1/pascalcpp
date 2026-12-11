@@ -534,7 +534,11 @@ static __global__ void __launch_bounds__(256, 2) lightning_indexer_kernel_gemm4(
             float2 lo = make_float2(0.0f, 0.0f), hi = lo;
             if (p < n_kv) {
                 const char * row = K + (int64_t) (kidx ? kidx[p] : p)*nbk2 + s*nbk3;
-                if constexpr (TYPE_K == GGML_TYPE_F16) {
+                if constexpr (TYPE_K == GGML_TYPE_F32) {
+                    const float4 v = *(const float4 *) (row + (d0 + 4*c4)*sizeof(float));
+                    lo = make_float2(v.x, v.y);
+                    hi = make_float2(v.z, v.w);
+                } else if constexpr (TYPE_K == GGML_TYPE_F16) {
                     const uint2 raw = *(const uint2 *) (row + (d0 + 4*c4)*sizeof(half));
                     lo = __half22float2(*(const half2 *) &raw.x);
                     hi = __half22float2(*(const half2 *) &raw.y);
@@ -748,7 +752,8 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             GGML_ABORT("fatal error");
         }
     } else if (n_embd == 128 && n_head == 4 && (n_batch >= LI_GEMM_BT || m->type == GGML_TYPE_I32) &&
-               (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q4_0 || k->type == GGML_TYPE_Q8_0) &&
+               (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q4_0 || k->type == GGML_TYPE_Q8_0 ||
+                (m->type == GGML_TYPE_I32 && k->type == GGML_TYPE_F32)) &&
                [] { const char * e = getenv("GGML_CUDA_LI_GEMM"); return !e || atoi(e) != 0; }() &&
                (uintptr_t) q_d % 16 == 0 && nbq1 % 16 == 0 && nbq2 % 16 == 0 && nbq3 % 16 == 0 &&
                (k->type != GGML_TYPE_F16 || ((uintptr_t) k_d % 8 == 0 && nbk2 % 8 == 0 && nbk3 % 8 == 0))) {
@@ -766,9 +771,10 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         LI_GEMM4_CASE(GGML_TYPE_F16)
         LI_GEMM4_CASE(GGML_TYPE_Q4_0)
         LI_GEMM4_CASE(GGML_TYPE_Q8_0)
+        LI_GEMM4_CASE(GGML_TYPE_F32)
 #undef LI_GEMM4_CASE
     } else if (m->type == GGML_TYPE_I32) {
-        GGML_ABORT("lightning indexer: a range mask needs the gemm4 kernel (4 heads x 128, >= 32 queries, f16/q4_0/q8_0 keys)");
+        GGML_ABORT("lightning indexer: a range mask needs the gemm4 kernel (4 heads x 128, >= 32 queries, f16/f32/q4_0/q8_0 keys)");
     } else if (n_embd == 128 && n_head == 4 && n_batch >= LIGHTNING_INDEXER_TILE_TOKENS) {
         // too few heads for a wmma tile, the tile kernel shares the keys across the tokens
         constexpr int WARPS_PER_BLOCK = 8;
@@ -837,7 +843,7 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
     if (m->type == GGML_TYPE_I32) {   // range mask: the gemm4 kernel's shapes only
         const char * e = getenv("GGML_CUDA_LI_GEMM");
         if ((e && atoi(e) == 0) || neq1 != 4 ||
-                (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q4_0 && k->type != GGML_TYPE_Q8_0) ||
+                (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q4_0 && k->type != GGML_TYPE_Q8_0 && k->type != GGML_TYPE_F32) ||
                 (uintptr_t) nbq1 % 16 != 0 || nbq2 % 16 != 0 || nbq3 % 16 != 0) {
             return false;
         }
