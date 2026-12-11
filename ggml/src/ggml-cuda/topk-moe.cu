@@ -277,8 +277,12 @@ __global__ void topk_moe_cuda(const float *         logits,
                 }
             }
 
-            if ((max_expert & (WARP_SIZE - 1)) == threadIdx.x) {
-                selection_wt[max_expert / WARP_SIZE] = -INFINITY;
+            // Mask through constant indices: a dynamic index spills selection_wt to local memory.
+#pragma unroll
+            for (int i = 0; i < experts_per_thread; i++) {
+                if (max_expert == threadIdx.x + i * WARP_SIZE) {
+                    selection_wt[i] = -INFINITY;
+                }
             }
         } else {
 #pragma unroll
@@ -300,13 +304,21 @@ __global__ void topk_moe_cuda(const float *         logits,
                 }
             }
 
-            if ((max_expert & (WARP_SIZE - 1)) == threadIdx.x) {
-                wt[max_expert / WARP_SIZE] = -INFINITY;
+            // Mask through constant indices: a dynamic index spills wt to local memory.
+#pragma unroll
+            for (int i = 0; i < experts_per_thread; i++) {
+                if (max_expert == threadIdx.x + i * WARP_SIZE) {
+                    wt[i] = -INFINITY;
+                }
             }
         }
 
-        if ((k & (WARP_SIZE - 1)) == threadIdx.x) {
-            output_weights[k / WARP_SIZE] = max_val;
+        // Every lane stores at most one slot (k % WARP_SIZE == lane), so use constant indices.
+#pragma unroll
+        for (int i = 0; i < experts_per_thread; i++) {
+            if (k == threadIdx.x + i * WARP_SIZE) {
+                output_weights[i] = max_val;
+            }
         }
 
         if ((max_expert & (WARP_SIZE - 1)) == threadIdx.x) {
