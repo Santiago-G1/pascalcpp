@@ -679,7 +679,13 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
         float max_bias = 0.0f;
         memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
-        const int ncols2 = ggml_cuda_fattn_vec_gqa_fold(gqa_ratio, int(Q->ne[2]), max_bias, D);
+        int ncols2 = ggml_cuda_fattn_vec_gqa_fold(gqa_ratio, int(Q->ne[2]), max_bias, D);
+
+        // The fold runs ncols2 heads in series in one block; with a short context the grid is tiny
+        // (kv/nthreads blocks), so cap the fold at 2 below 2048 keys. Longer contexts keep it.
+        if (ncols2 > 2 && K->ne[1] <= 2048) {
+            ncols2 = 2;
+        }
 
         if (logit_softcap == 0.0f) {
             constexpr bool use_logit_softcap = false;
